@@ -1,6 +1,9 @@
 #include "ultramodern/ultra64.h"
 #include "ultramodern/ultramodern.hpp"
 #include "ultramodern/scheduler_tick.hpp"
+#if defined(PSR_PLATFORM_PS4)
+#include "ultramodern/platform/ps4.hpp"
+#endif
 
 void ultramodern::set_callbacks(
     const rsp::callbacks_t& rsp_callbacks,
@@ -14,8 +17,13 @@ void ultramodern::set_callbacks(
 ) {
     ultramodern::rsp::set_callbacks(rsp_callbacks);
     ultramodern::renderer::set_callbacks(renderer_callbacks);
+#if defined(PSR_PLATFORM_PS4)
+    ultramodern::set_audio_callbacks(ultramodern::platform::ps4::audio_callbacks());
+    ultramodern::input::set_callbacks(ultramodern::platform::ps4::input_callbacks());
+#else
     ultramodern::set_audio_callbacks(audio_callbacks);
     ultramodern::input::set_callbacks(input_callbacks);
+#endif
     (void)gfx_callbacks; // nothing yet
     ultramodern::events::set_callbacks(events_callbacks);
     ultramodern::error_handling::set_callbacks(error_handling_callbacks);

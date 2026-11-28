@@ -56,6 +56,8 @@ namespace ultramodern {
 // TODO add a native window handle option here (Display/Window for x11 and ANativeWindow for Android) as a compile-time option.
 #elif defined(__linux__) || defined(__ANDROID__)
         using WindowHandle = SDL_Window*;
+#elif defined(PSR_PLATFORM_PS4)
+        using WindowHandle = void*;
 #elif defined(__APPLE__)
         struct WindowHandle {
             void* window;

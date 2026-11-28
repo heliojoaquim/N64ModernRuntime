@@ -3,6 +3,7 @@
 
 #include <string>
 #include <optional>
+#include <compare>
 
 #include "json/json.hpp"
 

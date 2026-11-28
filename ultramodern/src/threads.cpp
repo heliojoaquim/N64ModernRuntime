@@ -97,6 +97,19 @@ void ultramodern::set_native_thread_name(const std::string& name) {
 void ultramodern::set_native_thread_priority(ThreadPriority pri) {
     // TODO linux thread priority
 }
+#elif defined(PSR_PLATFORM_PS4)
+#include <pthread.h>
+
+void ultramodern::set_native_thread_name(const std::string& name) {
+    const int result = pthread_set_name_np(pthread_self(), name.c_str());
+    if (result != 0) {
+        debug_printf("[Thread] pthread_set_name_np failed: %d\n", result);
+    }
+}
+
+void ultramodern::set_native_thread_priority(ThreadPriority pri) {
+    (void)pri;
+}
 #elif defined(__APPLE__)
 void ultramodern::set_native_thread_name(const std::string& name) {
     if (name.length() > 15) {

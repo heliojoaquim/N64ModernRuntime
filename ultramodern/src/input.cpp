@@ -18,15 +18,15 @@ ultramodern::input::get_connected_device_info(int controller_num) {
     return input_callbacks.get_connected_device_info(controller_num);
 }
 
-static std::chrono::high_resolution_clock::time_point input_poll_time;
+static ultramodern::timer_clock_t::time_point input_poll_time;
 
 static void update_poll_time() {
-    input_poll_time = std::chrono::high_resolution_clock::now();
+    input_poll_time = ultramodern::timer_clock_t::now();
 }
 
 void ultramodern::measure_input_latency() {
 #if 0
-    printf("Delta: %ld micros\n", std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::high_resolution_clock::now() - input_poll_time));
+    printf("Delta: %ld micros\n", std::chrono::duration_cast<std::chrono::microseconds>(ultramodern::timer_clock_t::now() - input_poll_time));
 #endif
 }
 

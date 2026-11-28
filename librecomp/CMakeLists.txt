@@ -40,6 +40,11 @@ add_library(librecomp STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/o1heap/o1heap/o1heap.c"
 )
 
+if (PSR_PLATFORM STREQUAL "PS4")
+    target_sources(librecomp PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/platform/ps4.cpp")
+endif()
+
 target_include_directories(librecomp PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"

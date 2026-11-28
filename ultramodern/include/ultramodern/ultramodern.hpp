@@ -100,6 +100,12 @@ extern "C" uint64_t ultramodern_cosim_scheduler_epoch(void);
 #endif
 
 namespace ultramodern {
+#if defined(PSR_PLATFORM_PS4)
+    using timer_clock_t = std::chrono::steady_clock;
+#else
+    using timer_clock_t = std::chrono::high_resolution_clock;
+#endif
+
 
 #ifdef N64_COSIM
 struct CosimSchedulerMutation {
@@ -184,11 +190,11 @@ void send_si_message(RDRAM_ARG1);
 uint32_t get_speed_multiplier();
 
 // Time
-std::chrono::high_resolution_clock::time_point get_start();
-std::chrono::high_resolution_clock::duration time_since_start();
+timer_clock_t::time_point get_start();
+timer_clock_t::duration time_since_start();
 void measure_input_latency();
 void sleep_milliseconds(uint32_t millis);
-void sleep_until(const std::chrono::high_resolution_clock::time_point& time_point);
+void sleep_until(const timer_clock_t::time_point& time_point);
 
 // Graphics
 uint32_t get_target_framerate(uint32_t original);

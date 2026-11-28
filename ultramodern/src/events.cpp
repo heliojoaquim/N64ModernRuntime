@@ -849,8 +849,8 @@ void vi_thread_func() {
         auto next = ultramodern::get_start() + (total_vis * 1000000us) / (60 * ultramodern::get_speed_multiplier());
         // A target more than a second away almost always means the host clock jumped
         // backward; in that case fire immediately rather than stalling for ages.
-        if (std::chrono::floor<std::chrono::seconds>(next - std::chrono::high_resolution_clock::now()) > 1s) {
-            next = std::chrono::high_resolution_clock::now();
+        if (std::chrono::floor<std::chrono::seconds>(next - ultramodern::timer_clock_t::now()) > 1s) {
+            next = ultramodern::timer_clock_t::now();
         }
         ultramodern::sleep_until(next);
         auto time_now = ultramodern::time_since_start();
@@ -1135,7 +1135,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
 #endif
                 ultramodern::measure_input_latency();
 
-                [[maybe_unused]] auto renderer_start = std::chrono::high_resolution_clock::now();
+                [[maybe_unused]] auto renderer_start = ultramodern::timer_clock_t::now();
                 // Stamp the in-flight DL tracker before entering the
                 // BLOCKING send_dl. If RT64 hangs inside, debug-server's
                 // current_dl cmd can read these atomics to identify the
@@ -1180,7 +1180,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
                     g_current_dl_exit_ms.store(ms, std::memory_order_relaxed);
                     g_current_dl_exit_seq.fetch_add(1, std::memory_order_release);
                 }
-                [[maybe_unused]] auto renderer_end = std::chrono::high_resolution_clock::now();
+                [[maybe_unused]] auto renderer_end = ultramodern::timer_clock_t::now();
 #ifndef N64_COSIM
                 dp_complete(task_action->task.t.type);
 #endif

@@ -14,7 +14,7 @@
 #endif
 
 // Reference point captured at load; every reported time is measured relative to it.
-static std::chrono::high_resolution_clock::time_point start_time = std::chrono::high_resolution_clock::now();
+static ultramodern::timer_clock_t::time_point start_time = ultramodern::timer_clock_t::now();
 // Bias applied to osGetTime so that osSetTime can move the apparent clock.
 static int64_t ostime_offset = 0;
 // Game speed multiplier (1 means no speedup)
@@ -58,7 +58,7 @@ struct {
 // Convert a wall-clock duration into N64 counter ticks. Integer math keeps full
 // precision; at 46,875 ticks/ms the running product does not overflow a 64-bit
 // value until well over a decade of uptime.
-uint64_t duration_to_ticks(std::chrono::high_resolution_clock::duration duration) {
+uint64_t duration_to_ticks(ultramodern::timer_clock_t::duration duration) {
     uint64_t micros = std::chrono::duration_cast<std::chrono::microseconds>(duration).count();
     // (micros * ticks/ms) / (micros/ms) = ticks
     return (micros * counter_per_ms) / 1000;
@@ -69,7 +69,7 @@ std::chrono::microseconds ticks_to_duration(uint64_t ticks) {
     return ticks * 1000us / counter_per_ms;
 }
 
-std::chrono::high_resolution_clock::time_point ticks_to_timepoint(uint64_t ticks) {
+ultramodern::timer_clock_t::time_point ticks_to_timepoint(uint64_t ticks) {
     return start_time + ticks_to_duration(ticks);
 }
 
@@ -77,7 +77,7 @@ uint64_t time_now() {
 #ifdef N64_COSIM
     return ultramodern_cosim_get_time_ticks();
 #else
-    return duration_to_ticks(std::chrono::high_resolution_clock::now() - start_time);
+    return duration_to_ticks(ultramodern::timer_clock_t::now() - start_time);
 #endif
 }
 
@@ -177,7 +177,7 @@ void timer_thread(RDRAM_ARG1) {
         pending.erase(next_);
 
         // How long until this timer's deadline relative to right now.
-        auto remaining = ticks_to_timepoint(next->timestamp) - std::chrono::high_resolution_clock::now();
+        auto remaining = ticks_to_timepoint(next->timestamp) - ultramodern::timer_clock_t::now();
 
         // Sleep until the deadline, but wake early if a command arrives first. A
         // non-positive remaining means the deadline already passed, so skip the
@@ -212,12 +212,12 @@ uint32_t ultramodern::get_speed_multiplier() {
     return speed_multiplier;
 }
 
-std::chrono::high_resolution_clock::time_point ultramodern::get_start() {
+ultramodern::timer_clock_t::time_point ultramodern::get_start() {
     return start_time;
 }
 
-std::chrono::high_resolution_clock::duration ultramodern::time_since_start() {
-    return std::chrono::high_resolution_clock::now() - start_time;
+ultramodern::timer_clock_t::duration ultramodern::time_since_start() {
+    return ultramodern::timer_clock_t::now() - start_time;
 }
 
 extern "C" u32 osGetCount() {
@@ -274,8 +274,8 @@ void ultramodern::sleep_milliseconds(uint32_t millis) {
     Sleep(millis);
 }
 
-void ultramodern::sleep_until(const std::chrono::high_resolution_clock::time_point& time_point) {
-    auto now = std::chrono::high_resolution_clock::now();
+void ultramodern::sleep_until(const ultramodern::timer_clock_t::time_point& time_point) {
+    auto now = ultramodern::timer_clock_t::now();
     if (time_point > now) {
         long long delta_ms = std::chrono::ceil<std::chrono::milliseconds>(time_point - now).count();
         Sleep(delta_ms);
@@ -288,7 +288,7 @@ void ultramodern::sleep_milliseconds(uint32_t millis) {
     std::this_thread::sleep_for(std::chrono::milliseconds{millis});
 }
 
-void ultramodern::sleep_until(const std::chrono::high_resolution_clock::time_point& time_point) {
+void ultramodern::sleep_until(const ultramodern::timer_clock_t::time_point& time_point) {
     std::this_thread::sleep_until(time_point);
 }
 

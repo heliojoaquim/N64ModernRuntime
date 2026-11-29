@@ -372,8 +372,11 @@ struct {
 
 const std::u8string save_folder = u8"saves";
 
-// A ponte path/u8string vive em u8_path.hpp (compartilhada com recomp.cpp).
+// A ponte path/u8string vive em u8_path.hpp e so e usada sob __ORBIS__: o
+// desktop tem os overloads nativos de path com basic_string<char8_t>.
+#if defined(__ORBIS__)
 #include "u8_path.hpp"
+#endif
 
 extern std::filesystem::path config_path;
 
@@ -382,11 +385,21 @@ std::filesystem::path ultramodern::get_save_file_path() {
 }
 
 void set_save_file_path(const std::u8string& subfolder, const std::u8string& name) {
-    std::filesystem::path dir = config_path / save_folder;   // operator/ da ponte
+#if defined(__ORBIS__)
+    // libc++ do SDK Orbis nao tem path::operator/= nem operator/ com
+    // basic_string<char8_t>; a ponte preserva os bytes (nomes ASCII).
+    std::filesystem::path dir = config_path / save_folder;
     if (!subfolder.empty()) {
-        dir /= recomp::u8_to_path(subfolder);                // path /= u8string nao existe na libc++ Orbis
+        dir /= recomp::u8_to_path(subfolder);
     }
     save_context.save_file_path = dir / recomp::u8_to_path(name + u8".bin");
+#else
+    std::filesystem::path dir = config_path / save_folder;
+    if (!subfolder.empty()) {
+        dir /= subfolder;
+    }
+    save_context.save_file_path = dir / (name + u8".bin");
+#endif
 }
 
 void update_save_file() {
@@ -397,9 +410,16 @@ void update_save_file() {
         if (save_file.good()) {
             std::lock_guard lock{ save_context.save_buffer_mutex };
             save_file.write(save_context.save_buffer.data(), save_context.save_buffer.size());
+            if (!save_file.good()) {
+                saving_failed = true;
+                fprintf(stderr, "[save] write failed: %s\n",
+                        ultramodern::get_save_file_path().string().c_str());
+            }
         }
         else {
             saving_failed = true;
+            fprintf(stderr, "[save] cannot open for writing: %s\n",
+                    ultramodern::get_save_file_path().string().c_str());
         }
     }
     if (!saving_failed) {

@@ -102,8 +102,26 @@ bool recomp::register_game(const recomp::GameEntry& entry) {
 
 void recomp::mods::initialize_mods() {
     N64Recomp::live_recompiler_init();
+    // Mods are optional on the console: a package install (or a full save-data
+    // mount) must never turn a failing create_directories into a throwing
+    // filesystem_error that kills the boot. Report and continue with no mods.
+#if defined(__ORBIS__)
+    std::error_code dir_ec;
+    std::filesystem::create_directories(config_path / mods_directory, dir_ec);
+    if (dir_ec) {
+        fprintf(stderr, "[mods] cannot create " PATHFMT ": %s (mods disabled)\n",
+                (config_path / mods_directory).c_str(), dir_ec.message().c_str());
+    }
+    dir_ec.clear();
+    std::filesystem::create_directories(config_path / mod_config_directory, dir_ec);
+    if (dir_ec) {
+        fprintf(stderr, "[mods] cannot create " PATHFMT ": %s\n",
+                (config_path / mod_config_directory).c_str(), dir_ec.message().c_str());
+    }
+#else
     std::filesystem::create_directories(config_path / mods_directory);
     std::filesystem::create_directories(config_path / mod_config_directory);
+#endif
     mod_context->set_mods_config_path(config_path / "mods.json");
     mod_context->set_mod_config_directory(config_path / mod_config_directory);
 }
@@ -413,7 +431,14 @@ recomp::RomValidationError recomp::select_rom(const std::filesystem::path& rom_p
         }
     }
 
-    write_file(config_path / game_entry.stored_filename(), rom_data);
+    // Cache copy: load_rom() prefers it on the next boot. On the console
+    // config_path is the save-data mount, far smaller than a 32 MB ROM, so the
+    // write is expected to fail there and the ROM is simply read from the
+    // package again; log it instead of ignoring the result.
+    if (!write_file(config_path / game_entry.stored_filename(), rom_data)) {
+        fprintf(stderr, "[rom] cannot cache the ROM under %s (reading it from the package each boot)\n",
+                (config_path / game_entry.stored_filename()).string().c_str());
+    }
     
     return recomp::RomValidationError::Good;
 }

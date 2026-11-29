@@ -225,7 +225,17 @@ bool check_stored_rom(const recomp::GameEntry& game_entry) {
 
     if (!check_hash(stored_rom_data, game_entry.rom_hash)) {
         // Hash mismatch: drop the cached ROM file if one is present.
+#if defined(__ORBIS__)
+        // Console: there is no ROM cache (see load_stored_rom). With the save
+        // mount failed config_path is empty, so this would target a *relative*
+        // path in the current directory; worse, the throwing remove() overload
+        // can throw a filesystem_error from recomp::start(), before the game
+        // thread even exists. Probe/remove with error_codes and ignore.
+        std::error_code rom_ec;
+        std::filesystem::remove(config_path / game_entry.stored_filename(), rom_ec);
+#else
         std::filesystem::remove(config_path / game_entry.stored_filename());
+#endif
         return false;
     }
 
@@ -962,7 +972,31 @@ bool wait_for_game_started(uint8_t* rdram, recomp_context* context) {
                 recomp::init_heap(rdram, recomp::mod_rdram_start + mod_ram_used);
 
                 save_type = game_entry.save_type;
+#if defined(__ORBIS__)
+                // Saving is optional on the console. init_saving() touches the
+                // save folder (create_directories / open) and a throwing
+                // filesystem_error there used to reach std::terminate and abort
+                // the boot right after on_init. Degrade instead of dying: the
+                // save buffer is already sized when the failure happens, so the
+                // guest keeps running and only persistence is lost (the same
+                // "saves disabled" the main applies when the mount fails).
+                try {
+                    ultramodern::init_saving(rdram);
+                }
+                catch (const std::exception& save_ex) {
+                    char boot_msg[512];
+                    const int boot_len = std::snprintf(boot_msg, sizeof(boot_msg),
+                                                       "[boot] init_saving failed: %s (saves disabled)\n",
+                                                       save_ex.what());
+                    if (boot_len > 0) {
+                        const size_t boot_n = size_t(boot_len) < sizeof(boot_msg)
+                                                  ? size_t(boot_len) : sizeof(boot_msg) - 1;
+                        (void)::write(2, boot_msg, boot_n);
+                    }
+                }
+#else
                 ultramodern::init_saving(rdram);
+#endif
 
 #if defined(__ORBIS__)
                 {

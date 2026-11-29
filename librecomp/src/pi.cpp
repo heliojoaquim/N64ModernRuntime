@@ -30,6 +30,9 @@
 #include <dbghelp.h>
 #pragma comment(lib, "dbghelp.lib")
 #endif
+#if defined(__ORBIS__)
+#include <unistd.h>            // write(2): unico primitivo de log que entrega on-device
+#endif
 #include "recomp.h"
 #include "librecomp/addresses.hpp"
 #include "librecomp/game.hpp"
@@ -527,7 +530,35 @@ void read_save_file() {
     std::filesystem::path save_file_path = ultramodern::get_save_file_path();
 
     // Ensure the save file directory exists.
+#if defined(__ORBIS__)
+    // Console: the save folder lives inside config_path, which is the mounted
+    // save data. When sceSaveDataMount2 failed the mount aborts before
+    // recomp::register_config_path() runs, so config_path stays empty and this
+    // becomes the *relative* path "saves". Creating that relative directory
+    // fails with EINVAL ("Invalid argument"), and the throwing overload turned
+    // that into an uncaught std::filesystem::filesystem_error that aborted the
+    // process right after on_init (init_saving is called from the boot thread).
+    // Use the error_code overload and report on the raw write(2) channel stdio
+    // cannot replace, then continue with saves disabled: the buffer stays
+    // blank (no save on disk) and the write path already reports each failed
+    // flush. The boot must not die here.
+    std::error_code dir_ec;
+    std::filesystem::create_directories(save_file_path.parent_path(), dir_ec);
+    if (dir_ec) {
+        char boot_msg[512];
+        const int boot_len = std::snprintf(boot_msg, sizeof(boot_msg),
+                                           "[boot] save dir create failed: '%s': %s (saves disabled)\n",
+                                           save_file_path.parent_path().string().c_str(),
+                                           dir_ec.message().c_str());
+        if (boot_len > 0) {
+            const size_t boot_n = size_t(boot_len) < sizeof(boot_msg)
+                                      ? size_t(boot_len) : sizeof(boot_msg) - 1;
+            (void)::write(2, boot_msg, boot_n);
+        }
+    }
+#else
     std::filesystem::create_directories(save_file_path.parent_path());
+#endif
 
     const char blank_value =
         recomp::get_save_type() == recomp::SaveType::Flashram ? static_cast<char>(0xFF) : 0;

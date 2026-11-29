@@ -33,6 +33,7 @@
 
 #include "recomp.h"
 #if defined(__ORBIS__)
+#include <unistd.h>            // write(2): unico primitivo de log que entrega on-device
 #include <orbis/libkernel.h>   // sceKernelAllocateDirectMemory / MapDirectMemory
 #endif
 #include "librecomp/overlays.hpp"
@@ -902,9 +903,23 @@ bool wait_for_game_started(uint8_t* rdram, recomp_context* context) {
                 // Boot trace: the console run dies with a bare SIGABRT and no
                 // message, so mark each remaining step. The last marker printed
                 // names the step that killed the process.
-                std::fprintf(stderr, "[boot] after on_init (mod_game_id='%s')\n",
-                             game_entry.mod_game_id.c_str());
-                std::fflush(stderr);
+                //
+                // On Orbis stdio never delivers: fprintf/fputs to fd 1/2 leave
+                // /data/psr_{stdout,stderr}.log at 0 bytes even with _IONBF
+                // (measured on hardware), while raw write(2) does land. So the
+                // markers are formatted into a local buffer and pushed through
+                // write() directly - no fflush, which has nothing to flush.
+                {
+                    char boot_msg[192];
+                    const int boot_len = std::snprintf(boot_msg, sizeof(boot_msg),
+                                                       "[boot] after on_init (mod_game_id='%s')\n",
+                                                       game_entry.mod_game_id.c_str());
+                    if (boot_len > 0) {
+                        const size_t boot_n = size_t(boot_len) < sizeof(boot_msg)
+                                                  ? size_t(boot_len) : sizeof(boot_msg) - 1;
+                        (void)::write(2, boot_msg, boot_n);
+                    }
+                }
 #endif
 
                 uint32_t mod_ram_used = 0;
@@ -931,8 +946,17 @@ bool wait_for_game_started(uint8_t* rdram, recomp_context* context) {
                     }
                 }
 #if defined(__ORBIS__)
-                std::fprintf(stderr, "[boot] mods loaded (mod_ram_used=%u)\n", (unsigned)mod_ram_used);
-                std::fflush(stderr);
+                {
+                    char boot_msg[128];
+                    const int boot_len = std::snprintf(boot_msg, sizeof(boot_msg),
+                                                       "[boot] mods loaded (mod_ram_used=%u)\n",
+                                                       (unsigned)mod_ram_used);
+                    if (boot_len > 0) {
+                        const size_t boot_n = size_t(boot_len) < sizeof(boot_msg)
+                                                  ? size_t(boot_len) : sizeof(boot_msg) - 1;
+                        (void)::write(2, boot_msg, boot_n);
+                    }
+                }
 #endif
 
                 recomp::init_heap(rdram, recomp::mod_rdram_start + mod_ram_used);
@@ -941,9 +965,17 @@ bool wait_for_game_started(uint8_t* rdram, recomp_context* context) {
                 ultramodern::init_saving(rdram);
 
 #if defined(__ORBIS__)
-                std::fprintf(stderr, "[boot] mods+heap+saving done (mod_ram_used=%u) -> entrypoint\n",
-                             (unsigned)mod_ram_used);
-                std::fflush(stderr);
+                {
+                    char boot_msg[128];
+                    const int boot_len = std::snprintf(boot_msg, sizeof(boot_msg),
+                                                       "[boot] mods+heap+saving done (mod_ram_used=%u) -> entrypoint\n",
+                                                       (unsigned)mod_ram_used);
+                    if (boot_len > 0) {
+                        const size_t boot_n = size_t(boot_len) < sizeof(boot_msg)
+                                                  ? size_t(boot_len) : sizeof(boot_msg) - 1;
+                        (void)::write(2, boot_msg, boot_n);
+                    }
+                }
 #endif
                 try {
                     game_entry.entrypoint(rdram, context);
@@ -952,8 +984,10 @@ bool wait_for_game_started(uint8_t* rdram, recomp_context* context) {
 
                 }
 #if defined(__ORBIS__)
-                std::fprintf(stderr, "[boot] entrypoint returned\n");
-                std::fflush(stderr);
+                {
+                    const char boot_msg[] = "[boot] entrypoint returned\n";
+                    (void)::write(2, boot_msg, sizeof(boot_msg) - 1);
+                }
 #endif
             }
             return true;

@@ -104,7 +104,13 @@ namespace sched_log {
 
     static_assert(sizeof(Event) == 48, "scheduler queue event size changed");
 
+    // PS4: 1/8 of the desktop cap — .bss counts against the kernel's
+    // app-image span ceiling; the recording/reporting code is unchanged.
+#if defined(__ORBIS__)
+    constexpr size_t RING_CAP = 8192;
+#else
     constexpr size_t RING_CAP = 65536;
+#endif
     static Event ring[RING_CAP];
     static std::atomic<uint64_t> next_seq{0};
     static std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();

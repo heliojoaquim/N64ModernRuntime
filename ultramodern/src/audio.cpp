@@ -31,7 +31,14 @@ struct AiSubmitEvent {
     uint32_t pad_;
     uint8_t  data[2208];
 };
+// PS4: 1/8 of the desktop cap — .bss counts against the kernel's app-image
+// span (SYSTEM_IMAGE_ALLOC_ERROR past ~0x1C000000), so the diagnostic ring
+// keeps ~2.2 MiB instead of ~18 MiB. Same events, shorter retention.
+#if defined(__ORBIS__)
+constexpr size_t AI_SUBMIT_RING_CAP = 1024;
+#else
 constexpr size_t AI_SUBMIT_RING_CAP = 8192;   // x ~2.2 KiB = ~18 MiB
+#endif
 AiSubmitEvent g_ai_submit_ring[AI_SUBMIT_RING_CAP];
 std::atomic<uint64_t> g_ai_submit_seq{0};
 std::mutex g_ai_submit_mtx;

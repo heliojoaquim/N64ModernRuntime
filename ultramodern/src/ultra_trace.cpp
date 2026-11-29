@@ -39,7 +39,14 @@
 
 namespace {
 
+// PS4: .bss counts against the kernel's app-image span ceiling
+// (SYSTEM_IMAGE_ALLOC_ERROR past ~0x1C000000), so both trace buffers keep 1/8
+// of the desktop capacity on Orbis. Recording/reporting code is unchanged.
+#if defined(__ORBIS__)
+constexpr uint32_t kCapacity = 2048;  /* power of two — sliding window */
+#else
 constexpr uint32_t kCapacity = 16384; /* power of two — sliding window */
+#endif
 constexpr uint32_t kMask     = kCapacity - 1;
 
 /* Boot-history capacity. This is a SEPARATE buffer that fills once
@@ -49,7 +56,11 @@ constexpr uint32_t kMask     = kCapacity - 1;
  * libultra boot (osCreate*, osStartThread, osViSetEvent,
  * osContInit, osEepromProbe, etc. — order of hundreds to a few
  * thousand events). Memory cost is ~2.4MB once. */
+#if defined(__ORBIS__)
+constexpr uint32_t kBootCapacity = 4096;
+#else
 constexpr uint32_t kBootCapacity = 32768;
+#endif
 
 struct Slot {
     /* Marker that the writer has finished filling the slot. We

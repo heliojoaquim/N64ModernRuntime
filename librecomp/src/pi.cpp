@@ -59,7 +59,13 @@ struct PiFillEvent {
     uint32_t size;
     uint32_t pad;
 };
+// PS4: 1/8 of the desktop cap — .bss counts against the kernel's app-image
+// span ceiling; the dump/query code below is unchanged (shorter retention).
+#if defined(__ORBIS__)
+constexpr uint32_t kPiFillCap = 32768;
+#else
 constexpr uint32_t kPiFillCap = 262144;
+#endif
 PiFillEvent g_pi_fills[kPiFillCap]{};
 std::atomic<uint64_t> g_pi_fill_seq{0};
 const std::chrono::steady_clock::time_point g_pi_fill_t0 =

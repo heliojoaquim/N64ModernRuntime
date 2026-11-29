@@ -73,7 +73,13 @@ namespace mesg_log {
     // 1024 was getting saturated by VI retraces (60/sec) within ~17 seconds,
     // burying any non-VI events from menu transitions before we could query.
     // 65536 events × 40 bytes ≈ 2.5 MB, acceptable for diagnostics.
+    // PS4: 1/8 of both caps — .bss counts against the kernel's app-image span
+    // ceiling (SYSTEM_IMAGE_ALLOC_ERROR); the query interface is unchanged.
+#if defined(__ORBIS__)
+    constexpr size_t RING_CAP = 8192;
+#else
     constexpr size_t RING_CAP = 65536;
+#endif
     static Event ring[RING_CAP];
     static std::atomic<uint64_t> next_seq{0};
     static std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
@@ -100,7 +106,11 @@ namespace mesg_log {
         uint32_t count;            // total events recorded for this queue
         Event     last[QEVENTS];   // ring of the last QEVENTS events on this queue
     };
+#if defined(__ORBIS__)
+    constexpr size_t QCAP = 128;   // PS4: 1/8 of 1024 (app-image span)
+#else
     constexpr size_t QCAP = 1024;
+#endif
     static QState qstates[QCAP];
 
     inline void qstate_push(uint32_t mq, const Event& e) {

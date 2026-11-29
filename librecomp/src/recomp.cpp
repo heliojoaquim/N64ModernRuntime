@@ -26,12 +26,15 @@
 #include <mutex>
 #include <array>
 #include <cinttypes>
+#if !defined(__ORBIS__) // a libc++ do SDK Orbis nao tem <cuchar>; nada dele e usado neste arquivo
 #include <cuchar>
+#endif
 #include <charconv>
 
 #include "recomp.h"
 #include "librecomp/overlays.hpp"
 #include "librecomp/game.hpp"
+#include "u8_path.hpp"
 #include "xxHash/xxh3.h"
 #include "ultramodern/ultramodern.hpp"
 #include "ultramodern/scheduler_tick.hpp"

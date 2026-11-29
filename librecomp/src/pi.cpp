@@ -366,6 +366,9 @@ struct {
 
 const std::u8string save_folder = u8"saves";
 
+// A ponte path/u8string vive em u8_path.hpp (compartilhada com recomp.cpp).
+#include "u8_path.hpp"
+
 extern std::filesystem::path config_path;
 
 std::filesystem::path ultramodern::get_save_file_path() {
@@ -373,11 +376,11 @@ std::filesystem::path ultramodern::get_save_file_path() {
 }
 
 void set_save_file_path(const std::u8string& subfolder, const std::u8string& name) {
-    std::filesystem::path dir = config_path / save_folder;
+    std::filesystem::path dir = config_path / save_folder;   // operator/ da ponte
     if (!subfolder.empty()) {
-        dir /= subfolder;
+        dir /= recomp::u8_to_path(subfolder);                // path /= u8string nao existe na libc++ Orbis
     }
-    save_context.save_file_path = dir / (name + u8".bin");
+    save_context.save_file_path = dir / recomp::u8_to_path(name + u8".bin");
 }
 
 void update_save_file() {

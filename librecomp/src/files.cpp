@@ -1,11 +1,27 @@
 #include "files.hpp"
 
+#include <string>
+
 constexpr std::u8string_view backup_suffix = u8".bak";
 constexpr std::u8string_view temp_suffix = u8".temp";
 
+namespace {
+// libc++ built for this target uses char paths, and its path::operator+= has no
+// overload taking std::u8string_view (the desktop standard libraries provide
+// one). Append the ASCII suffix byte for byte there; every other platform keeps
+// the original expression untouched.
+void append_suffix(std::filesystem::path& path, std::u8string_view suffix) {
+#if defined(__ORBIS__)
+    path += std::string(reinterpret_cast<const char*>(suffix.data()), suffix.size());
+#else
+    path += suffix;
+#endif
+}
+} // namespace
+
 std::ifstream recomp::open_input_backup_file(const std::filesystem::path& filepath, std::ios_base::openmode mode) {
     std::filesystem::path backup_path{filepath};
-    backup_path += backup_suffix;
+    append_suffix(backup_path, backup_suffix);
     return std::ifstream{backup_path, mode};
 }
 
@@ -22,7 +38,7 @@ std::ifstream recomp::open_input_file_with_backup(const std::filesystem::path& f
 
 std::ofstream recomp::open_output_file_with_backup(const std::filesystem::path& filepath, std::ios_base::openmode mode) {
     std::filesystem::path temp_path{filepath};
-    temp_path += temp_suffix;
+    append_suffix(temp_path, temp_suffix);
     std::ofstream temp_file_out{ temp_path, mode };
 
     return temp_file_out;
@@ -30,10 +46,10 @@ std::ofstream recomp::open_output_file_with_backup(const std::filesystem::path& 
 
 bool recomp::finalize_output_file_with_backup(const std::filesystem::path& filepath) {
     std::filesystem::path backup_path{filepath};
-    backup_path += backup_suffix;
+    append_suffix(backup_path, backup_suffix);
 
     std::filesystem::path temp_path{filepath};
-    temp_path += temp_suffix;
+    append_suffix(temp_path, temp_suffix);
 
     std::error_code ec;
     if (std::filesystem::exists(filepath, ec)) {

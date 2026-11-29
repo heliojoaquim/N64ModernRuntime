@@ -32,6 +32,9 @@
 #include <charconv>
 
 #include "recomp.h"
+#if defined(__ORBIS__)
+#include <orbis/libkernel.h>   // sceKernelAllocateDirectMemory / MapDirectMemory
+#endif
 #include "librecomp/overlays.hpp"
 #include "librecomp/game.hpp"
 #include "u8_path.hpp"
@@ -249,7 +252,22 @@ bool recomp::load_stored_rom(std::u8string& game_id) {
     if (find_it == game_roms.end()) {
         return false;
     }
-    
+#if defined(__ORBIS__)
+    // Console: the ROM is a read-only package asset. There is no cache to read:
+    // the save-data mount is a desktop mechanism (variable ROM sources) and a
+    // 32 MiB ROM does not fit a save slot anyway, and the mount itself may have
+    // failed ("saves disabled"). Read the packaged ROM directly, as the port's
+    // main does. Nothing is removed on a hash mismatch - it is read-only.
+    std::vector<uint8_t> stored_rom_data = read_file(std::filesystem::path("/app0/baserom.z64"));
+
+    if (!check_hash(stored_rom_data, find_it->second.rom_hash)) {
+        printf("[rom] /app0/baserom.z64 failed validation (%zu bytes)\n", stored_rom_data.size());
+        return false;
+    }
+
+    recomp::set_rom_contents(std::move(stored_rom_data));
+    return true;
+#else
     std::vector<uint8_t> stored_rom_data = read_file(config_path / find_it->second.stored_filename());
 
     if (!check_hash(stored_rom_data, find_it->second.rom_hash)) {
@@ -260,6 +278,7 @@ bool recomp::load_stored_rom(std::u8string& game_id) {
 
     recomp::set_rom_contents(std::move(stored_rom_data));
     return true;
+#endif
 }
 
 const recomp::Version& recomp::get_project_version() {
@@ -431,14 +450,16 @@ recomp::RomValidationError recomp::select_rom(const std::filesystem::path& rom_p
         }
     }
 
-    // Cache copy: load_rom() prefers it on the next boot. On the console
-    // config_path is the save-data mount, far smaller than a 32 MB ROM, so the
-    // write is expected to fail there and the ROM is simply read from the
-    // package again; log it instead of ignoring the result.
+    // Cache copy: load_rom() prefers it on the next boot. On the console there
+    // is no cache - load_stored_rom() reads the packaged ROM - so nothing is
+    // written to the save-data mount (which cannot hold 32 MiB and may not even
+    // be mounted).
+#if !defined(__ORBIS__)
     if (!write_file(config_path / game_entry.stored_filename(), rom_data)) {
         fprintf(stderr, "[rom] cannot cache the ROM under %s (reading it from the package each boot)\n",
                 (config_path / game_entry.stored_filename()).string().c_str());
     }
+#endif
     
     return recomp::RomValidationError::Good;
 }
@@ -996,7 +1017,44 @@ void recomp::start(
     // so stray accesses to invalid addresses fault instead of succeeding.
     uint8_t* rdram;
     bool alloc_failed;
-#ifdef _WIN32
+#if defined(__ORBIS__)
+    // Orbis: anonymous PROT_NONE reservations are not available, so the 4 GiB
+    // window cannot be reserved. Back the accessible window (mem_size: cached
+    // RDRAM + kseg1's MMIO/cart mirror) with direct memory and map it RW;
+    // everything past it stays unmapped, so a stray access faults (stronger
+    // than PROT_NONE, which only traps when touched).
+    // Alignment/type/protection as in the proven videoout_smoke path.
+    constexpr size_t kRdrAlignment = 0x200000;   // 2 MiB
+    constexpr int32_t kRdrMemoryType = 3;
+    constexpr int32_t kRdrProtection = 0x33;     // CPU+GPU read/write
+
+    off_t rdram_phys = 0;
+    int32_t alloc_rc = sceKernelAllocateDirectMemory(
+        0, sceKernelGetDirectMemorySize(), mem_size, kRdrAlignment,
+        kRdrMemoryType, &rdram_phys);
+    if (alloc_rc != 0) {
+        printf("[rdram] sceKernelAllocateDirectMemory(%zu bytes) failed: 0x%08X\n",
+               static_cast<size_t>(mem_size), static_cast<uint32_t>(alloc_rc));
+        alloc_failed = true;
+    }
+    else {
+        void* mapped = nullptr;
+        int32_t map_rc = sceKernelMapDirectMemory(
+            &mapped, mem_size, kRdrProtection, 0, rdram_phys, kRdrAlignment);
+        if (map_rc != 0) {
+            printf("[rdram] sceKernelMapDirectMemory failed: 0x%08X\n",
+                   static_cast<uint32_t>(map_rc));
+            alloc_failed = true;
+        }
+        else {
+            rdram = static_cast<uint8_t*>(mapped);
+            alloc_failed = false;
+            printf("[rdram] direct memory: %zu MiB, phys 0x%llX, mapped at %p\n",
+                   static_cast<size_t>(mem_size) / (1024u * 1024u),
+                   static_cast<unsigned long long>(rdram_phys), mapped);
+        }
+    }
+#elif defined(_WIN32)
     rdram = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, allocation_size, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS));
     DWORD old_protect = 0;
     alloc_failed = (rdram == nullptr);
@@ -1058,7 +1116,12 @@ void recomp::start(
     
     // Release the rdram allocation.
     bool free_failed;
-#ifdef _WIN32
+#if defined(__ORBIS__)
+    // The direct-memory window is released when the process exits; unmapping it
+    // here would only matter for a start-over, which the resident loop never does.
+    (void)rdram;
+    free_failed = false;
+#elif defined(_WIN32)
     // VirtualFree yields zero when it fails.
     free_failed = (VirtualFree(rdram, 0, MEM_RELEASE) == 0);
 #else

@@ -898,6 +898,14 @@ bool wait_for_game_started(uint8_t* rdram, recomp_context* context) {
                 if (game_entry.on_init_callback) {
                     game_entry.on_init_callback(rdram, context);
                 }
+#if defined(__ORBIS__)
+                // Boot trace: the console run dies with a bare SIGABRT and no
+                // message, so mark each remaining step. The last marker printed
+                // names the step that killed the process.
+                std::fprintf(stderr, "[boot] after on_init (mod_game_id='%s')\n",
+                             game_entry.mod_game_id.c_str());
+                std::fflush(stderr);
+#endif
 
                 uint32_t mod_ram_used = 0;
                 if (!game_entry.mod_game_id.empty()) {
@@ -922,18 +930,31 @@ bool wait_for_game_started(uint8_t* rdram, recomp_context* context) {
                         return false;
                     }
                 }
+#if defined(__ORBIS__)
+                std::fprintf(stderr, "[boot] mods loaded (mod_ram_used=%u)\n", (unsigned)mod_ram_used);
+                std::fflush(stderr);
+#endif
 
                 recomp::init_heap(rdram, recomp::mod_rdram_start + mod_ram_used);
 
                 save_type = game_entry.save_type;
                 ultramodern::init_saving(rdram);
 
+#if defined(__ORBIS__)
+                std::fprintf(stderr, "[boot] mods+heap+saving done (mod_ram_used=%u) -> entrypoint\n",
+                             (unsigned)mod_ram_used);
+                std::fflush(stderr);
+#endif
                 try {
                     game_entry.entrypoint(rdram, context);
                     recomp_handle_tailcalls(rdram, context);
                 } catch (ultramodern::thread_terminated& terminated) {
 
                 }
+#if defined(__ORBIS__)
+                std::fprintf(stderr, "[boot] entrypoint returned\n");
+                std::fflush(stderr);
+#endif
             }
             return true;
 

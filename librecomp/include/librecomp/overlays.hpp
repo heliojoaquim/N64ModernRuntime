@@ -119,4 +119,11 @@ namespace recomp {
 extern "C" void load_overlays(uint32_t rom, int32_t ram_addr, uint32_t size);
 extern "C" void unload_overlays(int32_t ram_addr, uint32_t size);
 
+// DYN-02: invoked by the PI DMA path after a ROM->RDRAM copy. If the destination
+// range overlaps the dynamic-code window (0x80400000..0x80800000), any func_map
+// entry that the dynamic JIT compiled from those now-overwritten bytes is
+// dropped and its failure mark cleared, so the next call re-JITs the new
+// contents. No-op off Orbis.
+extern "C" void recomp_dynjit_invalidate(uint32_t addr, uint32_t size);
+
 #endif

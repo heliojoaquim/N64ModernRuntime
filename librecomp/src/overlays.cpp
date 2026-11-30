@@ -3957,8 +3957,16 @@ static recomp_func_t* jit_compile_function(uint32_t vram, uint8_t* rdram,
     sh->vram = vram;
     sh->rdram = rdram;
     sh->keep = keep;
-    sh->register_in_map = register_in_map;
+    // DYN-01: the worker MUST NOT publish to func_map. Registration is done by
+    // THIS thread below, and only after the compile completes within the
+    // watchdog budget. A compile that hangs is abandoned (its thread keeps
+    // running) and therefore can never register stale bytes for an address the
+    // caller has already marked failed. The compiled entry is still kept alive
+    // in g_jit_entries (jit_compile_inner keep=true), so nothing dangles.
+    sh->register_in_map = false;
 
+    constexpr int BUDGET_MS = 2000;
+    bool finished = false;
 #ifdef _WIN32
     // 256 MiB reserved (not committed) stack — address space only; pages
     // commit lazily as the recursion descends.
@@ -3973,21 +3981,13 @@ static recomp_func_t* jit_compile_function(uint32_t vram, uint8_t* rdram,
         if (out_code_size) *out_code_size = 0;
         return nullptr;
     }
-
-    constexpr int BUDGET_MS = 2000;
-    bool finished = false;
     for (int i = 0; i < BUDGET_MS / 5; i++) {
         if (sh->done.load(std::memory_order_acquire)) { finished = true; break; }
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    if (!finished) {
-        CloseHandle(h);  // abandon a hung/runaway compile (true infinite loop)
-        err.assign("JIT compile exceeded time budget (watchdog) — function "
-                   "triggers a live-recompiler hang");
-        if (out_func_size) *out_func_size = 0;
-        if (out_code_size) *out_code_size = 0;
-        return nullptr;
-    }
+    // CloseHandle does NOT kill a running thread — an abandoned worker keeps
+    // going, but with register_in_map=false it cannot publish. One leaked worker
+    // per stuck address (documented, rare).
     CloseHandle(h);
 #else
     std::thread worker([sh]() {
@@ -3997,11 +3997,44 @@ static recomp_func_t* jit_compile_function(uint32_t vram, uint8_t* rdram,
         sh->fn = fn; sh->err = std::move(e); sh->fs = fs; sh->cs = cs;
         sh->done.store(true, std::memory_order_release);
     });
-    worker.join();
+    // Wait with a wall-clock budget instead of join() (which would hang forever
+    // if the live recompiler loops). On timeout, DETACH the worker and return
+    // failure so the dynjit tier marks the address failed and falls to interp.
+    for (int i = 0; i < BUDGET_MS / 5; i++) {
+        if (sh->done.load(std::memory_order_acquire)) { finished = true; break; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (finished) {
+        worker.join();
+    } else {
+        worker.detach();
+#if defined(__ORBIS__)
+        psr_trace_now("[dynjit] JIT watchdog: 0x%08X not compiled in %d ms — "
+                      "worker abandoned (leaked, cannot register); falling to interp",
+                      vram, BUDGET_MS);
 #endif
+    }
+#endif
+
+    if (!finished) {
+        err.assign("JIT compile exceeded time budget (watchdog) — function "
+                   "triggers a live-recompiler hang");
+        if (out_func_size) *out_func_size = 0;
+        if (out_code_size) *out_code_size = 0;
+        return nullptr;
+    }
+
     err = sh->err;
     if (out_func_size) *out_func_size = sh->fs;
     if (out_code_size) *out_code_size = sh->cs;
+
+    // Caller-side registration: only on timely completion, and never for the
+    // validation sentinel (keep=false) or a null result.
+    if (register_in_map && sh->fn != nullptr &&
+        sh->fn != reinterpret_cast<recomp_func_t*>(0x1)) {
+        std::unique_lock<std::shared_mutex> lock(func_map_mutex);
+        func_map[(int32_t)vram] = sh->fn;
+    }
     return sh->fn;
 }
 
@@ -4115,10 +4148,15 @@ static bool dyn_jit_enabled() {
     return v != 0;
 }
 
-// Resident kseg0 above the static text and below the first overlay section
-// (0x81200000): the region the game DMA-copies code into at boot.
+// Dynamic-code window = the region the game DMA-copies code into. Upper bound
+// 0x80800000 because jit_compile_inner rejects vram >= 0x80800000 (outside the
+// resident 8 MiB kseg0 RDRAM image it snapshots — its resident-kseg0 guard), so
+// a wider window would only yield "not possible" attempts. Lower bound
+// 0x80400000 (not the static-text end 0x8007ED80): the 0x8007ED80..0x80400000
+// gap is game DATA (RDRAM/asset area), not called code, so it stays out and the
+// interpreter covers any stray call there.
 static bool addr_in_dynamic_code_window(uint32_t a) {
-    return a >= 0x80400000u && a < 0x81200000u;
+    return a >= 0x80400000u && a < 0x80800000u;
 }
 
 constexpr int kDynJitFailedSlots = 32;
@@ -4143,6 +4181,65 @@ static void dyn_jit_mark_failed(uint32_t a) {
                           (uint32_t)kDynJitFailedSlots;
     __atomic_store_n(&g_dyn_jit_failed[slot], a, __ATOMIC_RELAXED);
 }
+
+// DYN-02: vrams whose func_map entry was produced by the dynamic (RDRAM) JIT,
+// so a PI DMA that overwrites their bytes can drop the stale entry and force a
+// re-JIT of the new contents. We track explicitly (not "everything in the
+// window") so a section that load_overlays() legitimately registers inside the
+// window is never erased by mistake. Ring of 256; the dynamic code graph is a
+// handful of functions in practice.
+constexpr int kDynTrackSlots = 256;
+static uint32_t g_dyn_track_vram[kDynTrackSlots] = {};
+static uint32_t g_dyn_track_n = 0;
+
+static void dyn_jit_track(uint32_t vram) {
+    std::unique_lock<std::shared_mutex> lock(func_map_mutex);
+    if (g_dyn_track_n < (uint32_t)kDynTrackSlots) {
+        g_dyn_track_vram[g_dyn_track_n++] = vram;
+    }
+}
+
+// Called from the PI DMA path (pi.cpp) after the ROM->RDRAM copy. Declared
+// extern "C" in librecomp/overlays.hpp.
+extern "C" void recomp_dynjit_invalidate(uint32_t addr, uint32_t size) {
+    constexpr uint32_t kWinLo = 0x80400000u;
+    constexpr uint32_t kWinHi = 0x80800000u;
+    const uint32_t lo = addr;
+    uint32_t hi = addr + size;
+    if (hi < lo) {
+        hi = 0xFFFFFFFFu;   // wrap guard (not expected for a kseg0 destination)
+    }
+    uint32_t removed = 0;
+    {
+        std::unique_lock<std::shared_mutex> lock(func_map_mutex);
+        for (uint32_t i = 0; i < g_dyn_track_n; ) {
+            const uint32_t v = g_dyn_track_vram[i];
+            if (v >= lo && v < hi && v >= kWinLo && v < kWinHi) {
+                auto it = func_map.find((int32_t)v);
+                if (it != func_map.end()) {
+                    func_map.erase(it);
+                    ++removed;
+                }
+                g_dyn_track_vram[i] = g_dyn_track_vram[--g_dyn_track_n];
+                continue;
+            }
+            ++i;
+        }
+        // Clear failed marks in the range so the NEW bytes get a fresh JIT.
+        for (int i = 0; i < kDynJitFailedSlots; ++i) {
+            const uint32_t f = g_dyn_jit_failed[i];
+            if (f != 0 && f >= lo && f < hi && f >= kWinLo && f < kWinHi) {
+                g_dyn_jit_failed[i] = 0;
+            }
+        }
+    }
+    if (removed != 0) {
+        psr_trace_now("[dynjit] invalidated by DMA write: [%08X..%08X] %u entries",
+                      lo, hi, removed);
+    }
+}
+#else
+extern "C" void recomp_dynjit_invalidate(uint32_t, uint32_t) {}
 #endif
 
 static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
@@ -4328,6 +4425,7 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
             g_tier_jit_compiles.fetch_add(1, std::memory_order_relaxed);
 #if defined(__ORBIS__)
             if (jit_dynamic) {
+                dyn_jit_track((uint32_t)g_self_heal_addr);
                 psr_trace_now("[dynjit] JIT 0x%08X -> native, registered "
                               "(next call takes the static fast path)",
                               (uint32_t)g_self_heal_addr);

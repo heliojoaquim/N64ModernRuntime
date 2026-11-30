@@ -630,6 +630,14 @@ void do_dma(RDRAM_ARG PTR(OSMesgQueue) mq, gpr rdram_address, uint32_t physical_
             record_pi_fill((uint32_t)rdram_address & 0x1FFFFFFFu,
                            physical_addr, size);
 
+            // DYN-02: the game loads code/overlays via PI DMA. If this copy
+            // overwrites bytes in the dynamic-code window, drop any func_map
+            // entry the dynamic JIT compiled from the OLD contents (and clear its
+            // failed mark) so the next call re-JITs the new bytes. Runs before
+            // load_overlays() so a section it registers at the same address is not
+            // erased by mistake (we only remove vrams we tracked as dynjit).
+            recomp_dynjit_invalidate((uint32_t)rdram_address, size);
+
             // Register any recompiled code sections that fall within
             // this DMA range into func_map.
             uint32_t rom_offset = physical_addr - recomp::rom_base;

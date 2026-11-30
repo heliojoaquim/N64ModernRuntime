@@ -794,6 +794,9 @@ void init(uint8_t* rdram, recomp_context* ctx, gpr entrypoint) {
                 continue;
             }
             recomp::overlays::add_loaded_function((int32_t)e.vaddr, e.fn);
+            // A1: pinned against section-load/fragment eviction (see
+            // overlays.cpp func_map_erase_addr).
+            recomp::overlays::pin_hle_function(e.vaddr);
             ++registered;
         }
         psr_trace_now("[hle] registered %u libultra vaddrs absent from "

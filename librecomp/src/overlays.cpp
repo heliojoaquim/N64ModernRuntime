@@ -252,6 +252,50 @@ static const char* func_map_probe_env() {
     }
     return cached;
 }
+// ── A1: pinned HLE registrations survive eviction ───────────────────────────
+// recomp::init() registers libultra _recomp wrappers by vaddr (see
+// kOrbisHleRegs there). Section loads and fragment eviction erase func_map
+// entries by range, which used to drop those registrations mid-boot and send the
+// next indirect call back to the interpreter (the recurring misses of run #13:
+// osEPiWriteIo / osPfsIsPlug). The pinned set below is constant-initialized and
+// every func_map removal in this file goes through func_map_erase_addr(), so a
+// pinned address can never be evicted.
+constexpr int kHlePinsMax = 32;
+static uint32_t g_hle_pins[kHlePinsMax] = {0};  // constant-init
+static int g_hle_pin_count = 0;                 // constant-init
+
+static void pin_hle_function_impl(uint32_t vaddr) {
+    if (vaddr == 0) {
+        return;
+    }
+    for (int i = 0; i < g_hle_pin_count; ++i) {
+        if (g_hle_pins[i] == vaddr) {
+            return;
+        }
+    }
+    if (g_hle_pin_count < kHlePinsMax) {
+        g_hle_pins[g_hle_pin_count++] = vaddr;
+    }
+}
+
+static bool is_hle_pinned(int32_t addr) {
+    const uint32_t a = (uint32_t)addr;
+    for (int i = 0; i < g_hle_pin_count; ++i) {
+        if (g_hle_pins[i] == a) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Single choke point for func_map removals: pinned HLE wrappers are never evicted.
+static void func_map_erase_addr(int32_t addr) {
+    if (is_hle_pinned(addr)) {
+        return;
+    }
+    func_map.erase(addr);
+}
+
 static uint32_t frag_range_erase(uint32_t base, uint32_t size) {
     if (size == 0) return 0;
     FuncMapWriteLock _fml;
@@ -261,7 +305,7 @@ static uint32_t frag_range_erase(uint32_t base, uint32_t size) {
         uint32_t a = (uint32_t)kv.first;
         if (a >= lo && a < hi) doomed.push_back(kv.first);
     }
-    for (int32_t k : doomed) func_map.erase(k);
+    for (int32_t k : doomed) func_map_erase_addr(k);
     return (uint32_t)doomed.size();
 }
 // Last live runtime range per fragment id (set in register_runtime_fragment). When the same id
@@ -443,6 +487,12 @@ void recomp::overlays::register_base_exports(const FunctionExport* export_list) 
 recomp_func_t* recomp::overlays::get_base_export(const std::string& export_name) {
     auto found = base_exports.find(export_name);
     return found != base_exports.end() ? found->second : nullptr;
+}
+
+// A1: public entry point for the pinned-HLE set (see the block near the top of
+// this file). Called once per registration from recomp::init.
+void recomp::overlays::pin_hle_function(uint32_t vaddr) {
+    pin_hle_function_impl(vaddr);
 }
 
 recomp_func_ext_t* recomp::overlays::get_ext_base_export(const std::string& export_name) {
@@ -1032,14 +1082,14 @@ static void erase_section_func_aliases(const SectionTableEntry& section,
     if (func.func == nullptr) return;
 
     const int32_t offset = (int32_t)func.offset;
-    func_map.erase(runtime_base + offset);
+    func_map_erase_addr(runtime_base + offset);
     if ((int32_t)section.ram_addr != runtime_base) {
-        func_map.erase((int32_t)section.ram_addr + offset);
+        func_map_erase_addr((int32_t)section.ram_addr + offset);
     }
 
     uint32_t original_base = 0;
     if (section_original_fragment_base(section, original_base)) {
-        func_map.erase((int32_t)original_base + offset);
+        func_map_erase_addr((int32_t)original_base + offset);
     }
 }
 
@@ -1047,14 +1097,14 @@ static void erase_fragment_slot_aliases(const SectionTableEntry& section,
                                         int32_t runtime_base,
                                         uint32_t offset) {
     const int32_t signed_offset = (int32_t)offset;
-    func_map.erase(runtime_base + signed_offset);
+    func_map_erase_addr(runtime_base + signed_offset);
     if ((int32_t)section.ram_addr != runtime_base) {
-        func_map.erase((int32_t)section.ram_addr + signed_offset);
+        func_map_erase_addr((int32_t)section.ram_addr + signed_offset);
     }
 
     uint32_t original_base = 0;
     if (section_original_fragment_base(section, original_base)) {
-        func_map.erase((int32_t)original_base + signed_offset);
+        func_map_erase_addr((int32_t)original_base + signed_offset);
     }
 }
 
@@ -1184,7 +1234,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
                             fflush(stderr);
                         }
                     }
-                    func_map.erase(link_alias);
+                    func_map_erase_addr(link_alias);
                 }
             }
             // Also drop trampoline-scanner-installed entries (the J-slot
@@ -1218,7 +1268,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
                             fflush(stderr);
                         }
                     }
-                    func_map.erase(link_slot);
+                    func_map_erase_addr(link_slot);
                 }
             }
             // Reset the evicted section's address-table entry back to its

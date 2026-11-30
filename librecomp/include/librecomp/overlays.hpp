@@ -57,6 +57,11 @@ namespace recomp {
 
         void add_loaded_function(int32_t ram_addr, recomp_func_t* func);
 
+        // A1 (lote 6.M): mark a vaddr as HLE-pinned so section loads / fragment
+        // eviction never erase its func_map entry. Called from recomp::init for the
+        // libultra wrappers that the generator's table does not cover.
+        void pin_hle_function(uint32_t vaddr);
+
         // Stadium-style runtime trampoline scan. Called by the PI DMA
         // path right after a `load_overlays` returns. Looks for the
         // "header + jump_table + funcs" fragment layout HAL Labs' games

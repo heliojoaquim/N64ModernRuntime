@@ -136,27 +136,56 @@ static void baton_release() {
     baton_release_owned_by(baton_self());
 }
 
+// A2 (lote 6.M): the claim RETRIES instead of stealing. The handoff protocol
+// releases the baton BEFORE signalling, so a healthy wait lasts microseconds; the
+// old code took the baton by force on the first failure ("take it anyway"), which
+// desynchronised the owner permanently: after ONE breach every later handoff saw a
+// foreign owner and logged again — the 17k VIOLATIONs of run #13, all cascading
+// from that design.
+//
+// Now:
+//   * CAS 0 -> me wins immediately (the normal case);
+//   * a foreign owner means "wait for it" — sched_yield and retry. This is NOT a
+//     violation and is reported separately ("[baton] wait"), rate-limited;
+//   * only a stale/leaked owner survives kBatonMaxClaimSpins; THAT is the real
+//     breach, so it is what the VIOLATION line and counter record, and the claim
+//     takes the baton so the guest can move (documented escape hatch).
+constexpr int kBatonMaxClaimSpins = 20000;  // ~tens of ms of sched_yield
+static int g_baton_waits = 0;               // constant-init; slow claims seen
+
 static void baton_claim(const char* site) {
     const int32_t me = baton_self();
     if (me == 0) {
         return;  // primordial/host thread: not part of the guest baton
     }
-    int32_t expected = 0;
-    if (__atomic_compare_exchange_n(&g_baton_owner, &expected, me, false,
-                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        return;
+    for (int spins = 0; ; ++spins) {
+        int32_t expected = 0;
+        if (__atomic_compare_exchange_n(&g_baton_owner, &expected, me, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            return;  // acquired
+        }
+        if (expected == me) {
+            return;  // same thread re-claiming (wait_for_resumed then body entry)
+        }
+        if (spins >= kBatonMaxClaimSpins) {
+            const int n = __atomic_add_fetch(&g_baton_violations, 1, __ATOMIC_RELAXED);
+            if (n <= 32 || (n & 255) == 0) {
+                psr_trace_now("[baton] VIOLATION owner=%08x new=%08x site=%s spins=%d "
+                              "count=%d (owner never released)",
+                              (unsigned)expected, (unsigned)me, site, spins, n);
+            }
+            __atomic_store_n(&g_baton_owner, me, __ATOMIC_RELEASE);
+            return;
+        }
+        if (spins == 4096) {
+            const int w = __atomic_add_fetch(&g_baton_waits, 1, __ATOMIC_RELAXED);
+            if (w <= 16 || (w & 255) == 0) {
+                psr_trace_now("[baton] wait owner=%08x new=%08x site=%s spins=%d count=%d",
+                              (unsigned)expected, (unsigned)me, site, spins, w);
+            }
+        }
+        sched_yield();
     }
-    if (expected == me) {
-        return;  // same thread re-claiming (wait_for_resumed then body entry)
-    }
-    const int n = __atomic_add_fetch(&g_baton_violations, 1, __ATOMIC_RELAXED);
-    if (n <= 32 || (n & 1023) == 0) {
-        psr_trace_now("[baton] VIOLATION owner=%08x new=%08x site=%s count=%d",
-                      (unsigned)expected, (unsigned)me, site, n);
-    }
-    // Take it anyway: the log records the breach, the run continues with the
-    // newest claimant rather than deadlocking on a detector.
-    __atomic_store_n(&g_baton_owner, me, __ATOMIC_RELEASE);
 }
 
 // ── Monitor pump (lote 6.M) ──────────────────────────────────────────────────

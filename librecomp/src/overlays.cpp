@@ -4327,6 +4327,33 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
     const uint32_t entry_miss      = (uint32_t)g_last_lookup_miss_addr;
     const uint32_t entry_self_heal = (uint32_t)g_self_heal_addr;
 #if defined(__ORBIS__)
+    // ── DynJIT FIRST (before the self-heal hot cache) ────────────────────────
+    // The self-heal cache (below) bypasses the entire trampoline on a hit, so
+    // if a dynamic-window miss is handled by the self-heal's enclosing-function
+    // dispatch FIRST, the dynjit never runs and the cached decision carries the
+    // WRONG semantics (running the enclosing function from its prologue instead
+    // of the exact bytes at the miss address). Run the dynjit HERE, on the
+    // FIRST encounter, so its result (the exact-bytes JIT) is what gets cached.
+    // On success, register in func_map so the NEXT call doesn't even miss.
+    if (addr_in_dynamic_code_window(entry_self_heal) && dyn_jit_enabled() &&
+        !dyn_jit_already_failed(entry_self_heal)) {
+        std::string jit_err;
+        recomp_func_t* jitted = jit_compile_function(entry_self_heal, rdram, jit_err);
+        if (jitted != nullptr) {
+            dyn_jit_track(entry_self_heal);
+            psr_trace_now("[dynjit] interior 0x%08X -> native fragment from exact "
+                          "bytes (registered)", entry_self_heal);
+            selfheal_cache_insert(entry_self_heal, jitted, 0);
+            jitted(rdram, ctx);
+            return;
+        }
+        dyn_jit_mark_failed(entry_self_heal);
+        psr_trace_now("[dynjit] interior 0x%08X not compilable: %s "
+                      "(falling back to self-heal/interp)", entry_self_heal, jit_err.c_str());
+    }
+#endif
+
+#if defined(__ORBIS__)
     // ── Self-heal HOT CACHE (T1): FIRST thing, before any lock/classify/trace ──
     // If this miss address was already resolved by the self-heal tier, dispatch
     // straight into the enclosing recompiled function. The clean hot path does no

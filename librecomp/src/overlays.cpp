@@ -4052,6 +4052,30 @@ static uint32_t g_lookup_rl_key[kLookupRlSlots] = {};
 static uint32_t g_lookup_rl_val[kLookupRlSlots] = {};
 static uint32_t g_lookup_rl_next = 0;
 
+// T1 dump latch, kept SEPARATE from the rate counter: the dump fired on
+// `rl_n == 1` before, but no dump appeared in the trace, so it must not depend on
+// the rate-limit table's state at all. `g_dump_used` is an occupancy flag (so a
+// miss at address 0 still latches) and the first trampoline entry is logged
+// unconditionally, proving the path runs even if a per-address dump is skipped.
+constexpr int kDumpSlots = 16;
+static uint32_t g_dump_key[kDumpSlots] = {};
+static uint32_t g_dump_used[kDumpSlots] = {};
+static uint32_t g_dump_next = 0;
+static uint32_t g_dump_entered = 0;
+
+static bool dump_first_hit(uint32_t addr) {
+    for (int i = 0; i < kDumpSlots; ++i) {
+        if (g_dump_used[i] && g_dump_key[i] == addr) {
+            return false;
+        }
+    }
+    const uint32_t slot =
+        __atomic_fetch_add(&g_dump_next, 1, __ATOMIC_RELAXED) % (uint32_t)kDumpSlots;
+    __atomic_store_n(&g_dump_key[slot], addr, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_dump_used[slot], 1u, __ATOMIC_RELAXED);
+    return true;
+}
+
 static uint32_t lookup_rate_count(uint32_t addr) {
     for (int i = 0; i < kLookupRlSlots; ++i) {
         if (g_lookup_rl_key[i] == addr && g_lookup_rl_val[i] != 0) {
@@ -4066,6 +4090,58 @@ static uint32_t lookup_rate_count(uint32_t addr) {
     __atomic_store_n(&g_lookup_rl_key[slot], addr, __ATOMIC_RELAXED);
     __atomic_store_n(&g_lookup_rl_val[slot], 1, __ATOMIC_RELAXED);
     return 1;
+}
+
+// ── T2: JIT for runtime-copied RDRAM code ───────────────────────────────────
+// Run #16: the game copies code into resident kseg0 ABOVE the static text
+// (0x8007ED80) and calls it by function pointer — 0x804FF060 / 0x80553100.
+// No recompiled section covers that window, so every call missed the func_map
+// and the interpreter floor ran it (the 5-10 fps spin). The live recompiler
+// already compiles such resident bytes LITERALLY (absolute addresses baked in)
+// with use_lookup_for_all_function_calls=true, so a JIT'd dynamic function
+// calls other dynamic functions through get_function (each JIT'd on first miss
+// too). We extend the B3 tier's eligibility to this window under the SAME
+// guards (jit tier + SEH worker + discover_function_bounds). A failed compile
+// is cached so we don't retry (and re- spend the 2 s watchdog) every call.
+static bool dyn_jit_enabled() {
+    static int state = -1;  // constant-init (no guard)
+    int v = __atomic_load_n(&state, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char* e = std::getenv("PSR_DYN_JIT");
+        v = !(e && (e[0] == '0' || e[0] == 'n' || e[0] == 'N' ||
+                    e[0] == 'f' || e[0] == 'F')) ? 1 : 0;
+        __atomic_store_n(&state, v, __ATOMIC_RELAXED);
+    }
+    return v != 0;
+}
+
+// Resident kseg0 above the static text and below the first overlay section
+// (0x81200000): the region the game DMA-copies code into at boot.
+static bool addr_in_dynamic_code_window(uint32_t a) {
+    return a >= 0x80400000u && a < 0x81200000u;
+}
+
+constexpr int kDynJitFailedSlots = 32;
+static uint32_t g_dyn_jit_failed[kDynJitFailedSlots] = {};
+static uint32_t g_dyn_jit_failed_next = 0;
+
+static bool dyn_jit_already_failed(uint32_t a) {
+    for (int i = 0; i < kDynJitFailedSlots; ++i) {
+        if (g_dyn_jit_failed[i] == a && a != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void dyn_jit_mark_failed(uint32_t a) {
+    if (a == 0) {
+        return;
+    }
+    const uint32_t slot = __atomic_fetch_add(&g_dyn_jit_failed_next, 1,
+                                             __ATOMIC_RELAXED) %
+                          (uint32_t)kDynJitFailedSlots;
+    __atomic_store_n(&g_dyn_jit_failed[slot], a, __ATOMIC_RELAXED);
 }
 #endif
 
@@ -4101,16 +4177,22 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
             guest_pc_count = (uint32_t)cp.count;
         }
     }
-    // T2: rate-limited (first 8 per address, then 1/256); T1: first hit per
-    // address also dumps 64 bytes of RDRAM at the miss, so a trace shows whether
-    // the target is code (MIPS) or data (pointer/struct/zeros).
+    // Proof the trampoline ran at all, once per boot (independent of every
+    // other latch).
+    if (__atomic_exchange_n(&g_dump_entered, 1u, __ATOMIC_RELAXED) == 0) {
+        psr_trace_now("[lookup] TRAMPOLINE ENTERED (first this boot) miss=0x%08X ra=0x%08X",
+                      entry_miss, entry_ra);
+    }
+    // T2: rate-limited (first 8 per address, then 1/256).
     const uint32_t rl_n = lookup_rate_count(entry_miss);
     if (rl_n <= 8u || (rl_n & 255u) == 0u) {
         psr_trace_now("[lookup] guest ra=0x%08X pc=0x%08X (pc_count=%u) host_caller=%p miss=0x%08X (rl#%u)",
                       entry_ra, guest_pc, guest_pc_count,
                       __builtin_return_address(0), entry_miss, rl_n);
     }
-    if (rl_n == 1u) {
+    // T1: first hit of each miss address dumps 64 bytes — independent of the
+    // rate counter (this is what failed to fire before).
+    if (dump_first_hit(entry_miss)) {
         // Same guest->host mapping MEM_W uses: (vaddr - 0x80000000) & 0x3FFFFFFF.
         // Only dump inside the committed kseg0 window (offsets < 256 MiB here),
         // so reading it can never touch reserved-but-unmapped memory.
@@ -4208,21 +4290,33 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
     // are excluded and fall through to the graceful loud abort. On success we
     // recover; on failure we fall through to the same loud abort as before.
     bool jit_eligible = false;
+#if defined(__ORBIS__)
+    bool jit_dynamic = false;
+#endif
     if (jit_tier_enabled()) {
-        // Eligibility: B3 only handles genuine STATIC-section gaps. Overlay
-        // arena / loaded-fragment addresses violate its literal-compile model
-        // (see addr_in_resident_static_section) and JITing one crashes — those
-        // fall through to the graceful loud abort below.
+        // Eligibility: static-section gaps, plus (T2) the dynamic RDRAM window
+        // the game copies code into. The latter is safe because the live
+        // recompiler compiles resident bytes literally and validates bounds via
+        // discover_function_bounds; a non-code address fails there and falls to
+        // the interpreter. Overlay-arena addresses stay excluded.
+        const uint32_t jit_addr = (uint32_t)g_self_heal_addr;
         {
             std::shared_lock<std::shared_mutex> lock(func_map_mutex);
-            jit_eligible =
-                addr_in_resident_static_section((uint32_t)g_self_heal_addr);
+            jit_eligible = addr_in_resident_static_section(jit_addr);
         }
+#if defined(__ORBIS__)
+        if (!jit_eligible && dyn_jit_enabled() &&
+            addr_in_dynamic_code_window(jit_addr) &&
+            !dyn_jit_already_failed(jit_addr)) {
+            jit_eligible = true;
+            jit_dynamic = true;
+        }
+#endif
         if (!jit_eligible) {
             fprintf(stderr,
                 "[recomp] 0x%08X is not in a resident static section — B3 not "
                 "eligible (overlay/fragment gap), skipping JIT\n",
-                (uint32_t)g_self_heal_addr);
+                jit_addr);
             fflush(stderr);
         }
     }
@@ -4232,6 +4326,13 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
             jit_compile_function((uint32_t)g_self_heal_addr, rdram, jit_err);
         if (jitted != nullptr) {
             g_tier_jit_compiles.fetch_add(1, std::memory_order_relaxed);
+#if defined(__ORBIS__)
+            if (jit_dynamic) {
+                psr_trace_now("[dynjit] JIT 0x%08X -> native, registered "
+                              "(next call takes the static fast path)",
+                              (uint32_t)g_self_heal_addr);
+            }
+#endif
             fprintf(stderr,
                 "[recomp] JIT-compiled missing function 0x%08X — registered; "
                 "future calls take the static fast path\n",
@@ -4241,6 +4342,15 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
             return;
         }
         g_tier_jit_failures.fetch_add(1, std::memory_order_relaxed);
+#if defined(__ORBIS__)
+        if (jit_dynamic) {
+            // Cache the failure so a non-code address is not re-attempted (and
+            // does not log) on every call; stay on the interpreter floor.
+            dyn_jit_mark_failed((uint32_t)g_self_heal_addr);
+            psr_trace_now("[dynjit] JIT 0x%08X not possible: %s (pinned to interp)",
+                          (uint32_t)g_self_heal_addr, jit_err.c_str());
+        }
+#endif
         fprintf(stderr,
             "[recomp] JIT of 0x%08X not possible (%s) — aborting\n",
             (uint32_t)g_self_heal_addr, jit_err.c_str());

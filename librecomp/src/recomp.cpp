@@ -728,12 +728,34 @@ void run_thread_function(uint8_t* rdram, uint64_t addr, uint64_t sp, uint64_t ar
     recomp_handle_tailcalls(rdram, &ctx);
 }
 
+#if defined(__ORBIS__)
+// T2: __osPiGetAccess (0x80056840) / __osPiRelAccess (0x80056884) are libultra
+// internals with NO recompiled body and no other HLE wrapper. An indirect call to
+// them used to fall into the interpreter (raw libultra bytes, bypassing this
+// runtime's HLE) and the JIT tier tried to compile them — that attempt is what
+// emitted a call to address 0 (run #12: host_caller inside sljitLir.c). The PI
+// DMA path here is HLE, so the PI access semaphore is vestigial; both functions
+// are void/void, so a no-op is semantically correct and makes the LOOKUP SUCCEED
+// instead of falling through to the tiers.
+static void orbis_pi_access_noop(uint8_t* rdram, recomp_context* ctx) {
+    (void)rdram;
+    (void)ctx;
+}
+#endif
+
 void init(uint8_t* rdram, recomp_context* ctx, gpr entrypoint) {
     // Bring up the overlay subsystem.
     recomp::overlays::init_overlays();
 
     // Map the overlays that live within the first megabyte.
     load_overlays(0x1000, (int32_t)entrypoint, 1024 * 1024);
+
+#if defined(__ORBIS__)
+    // Registered AFTER the first 1 MB load so nothing in that load can replace it
+    // (the generated function table has no entry at these vaddrs anyway).
+    recomp::overlays::add_loaded_function((int32_t)0x80056840, orbis_pi_access_noop);
+    recomp::overlays::add_loaded_function((int32_t)0x80056884, orbis_pi_access_noop);
+#endif
 
     // Perform the opening 1MB DMA (ROM offset 0x1000 -> physical 0x10001000).
     recomp::do_rom_read(rdram, entrypoint, 0x10001000, 0x100000);

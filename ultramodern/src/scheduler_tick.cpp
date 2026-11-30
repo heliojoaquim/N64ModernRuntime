@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <thread>
 
 #include "ultramodern/ultra64.h"
@@ -112,6 +113,18 @@ static bool pump_trace_due(int* n) {
     const int v = __atomic_add_fetch(n, 1, __ATOMIC_RELAXED);
     return v <= 8 || (v & 63) == 0;
 }
+
+// ── Periodic per-thread guest PC sample (T1) ────────────────────────────────
+// The recompiled code carries no pc register, but every back-edge records its
+// target through record_loop_checkpoint(), keyed by guest thread id. Sampling
+// that from the monitor every ~1 s names the function a spinning thread is in
+// (resolve the vaddr against disasm/ or generated/), which is what the 43 s
+// VI loop of run #12 needs: 59 libultra events in 43 s means it never crosses an
+// OS boundary, so only the PC can identify it.
+constexpr int kPcSampleEveryTicks = 20;   // 20 * 50 ms = ~1 s
+constexpr uint32_t kPcSampleMaxThread = 20;  // ids 1..20 (t20 exists in this game)
+static int g_pc_sample_tick = 0;                     // constant-init
+static uint32_t g_pc_last[kPcSampleMaxThread + 1] = {0};  // constant-init
 #endif
 
 void monitor_func() {
@@ -122,6 +135,31 @@ void monitor_func() {
         if (!g_enabled.load(std::memory_order_relaxed)) continue;
 
 #if defined(__ORBIS__)
+        // T1: once per second, print the guest PC of every thread that has a loop
+        // checkpoint, and only when at least one of them changed since the last
+        // sample (a still-spinning thread repeats silently, a moving one shows up).
+        if ((++g_pc_sample_tick % kPcSampleEveryTicks) == 0) {
+            char pc_line[256];
+            int n = std::snprintf(pc_line, sizeof(pc_line), "[sched] pc:");
+            bool changed = false;
+            for (uint32_t id = 1; id <= kPcSampleMaxThread && n > 0 &&
+                                  n < (int)sizeof(pc_line); ++id) {
+                ultramodern_loop_checkpoint_event cp{};
+                if (!ultramodern_loop_checkpoint_get(id, &cp) || cp.pc == 0) {
+                    continue;  // never recorded a back-edge: skip
+                }
+                if (cp.pc != g_pc_last[id]) {
+                    g_pc_last[id] = cp.pc;
+                    changed = true;
+                }
+                n += std::snprintf(pc_line + n, sizeof(pc_line) - (size_t)n,
+                                   " t%u=0x%08X", id, cp.pc);
+            }
+            if (changed) {
+                psr_trace("%s", pc_line);
+            }
+        }
+
         // Pump (lote 6.M): see ultramodern_monitor_pump(). Runs FIRST, before the
         // "no game thread has resumed yet" early-outs, because the situation that
         // needs it is precisely "every guest thread is parked, nothing will run".

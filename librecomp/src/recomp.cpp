@@ -1110,6 +1110,7 @@ constexpr size_t kOrbisRdrRegion = 2u << 20;      // 2 MiB, one large page
 constexpr size_t kOrbisRdrRegions = 512;          // 1 GiB / 2 MiB
 uint8_t g_rdram_region_backed[kOrbisRdrRegions] = {};
 size_t g_rdram_committed_total = 0;
+size_t g_rdram_committed_regions = 0;             // count of backed 2 MiB regions
 
 // Back [offset, offset+size) of the reserved window `base` with direct memory,
 // 2 MiB at a time. Idempotent per region. Returns 0 on success, -1 on failure
@@ -1164,6 +1165,7 @@ int ps4_rdram_commit(uint8_t* base, size_t offset, size_t size,
         std::memset(want, 0, kOrbisRdrRegion);
         g_rdram_region_backed[region] = 1;
         g_rdram_committed_total += kOrbisRdrRegion;
+        ++g_rdram_committed_regions;
     }
     return 0;
 }
@@ -1229,15 +1231,24 @@ void recomp::start(
     // every guest->host offset at 0x3FFFFFFF, so nothing outside it is ever
     // addressed. Guest->offset layout inside the window:
     //   0x00000000  kseg0/kuseg: RDRAM (8 MiB), OSIoMesg/PI handles (0x80800000),
-    //               patch data (0x80801000), O1-heap base (0x81000000, unused by
-    //               this port) — commit the first 32 MiB.
+    //               patch data (0x80801000), O1-heap base (0x81000000) — commit
+    //               the first 32 MiB; 0x02000000..0x10000000 (224 MiB) extends the
+    //               kseg0 window to 256 MiB so the O1 heap (0x82000000-0x8FFFFFFF)
+    //               can grow.
+    //   0x20000000  kseg1 RDRAM alias (guest 0xA0000000-0xA3FFFFFF, PI domain 2):
+    //               direct physical reads of RDRAM through kseg1 — 64 MiB.
+    //   0x23E00000  kseg1 MMIO registers (guest 0xA3F00000-0xA4FFFFFF): the
+    //               zeroed pages give "no device present" semantics for raw
+    //               register polls — 18 MiB.
+    //   0x26000000  kseg1 64DD drive/Leo registers (guest 0xA6000000+, base in
+    //               pi.cpp): LeoCJCreateLeoManager writes them at boot — 1 MiB
+    //               (rounded up to one 2 MiB region).
+    //   0x28000000  kseg1 SRAM/flash (guest 0xA8000000+) — 64 KiB (one region).
     //   0x30000000  kseg1 cart mirror (guest 0xB0000000): mirror_rom_to_kseg1
     //               copies the ROM bytes here as a DISTINCT region (the mask maps
     //               0xB0000000 -> 0x30000000; it is not a hardware alias) —
-    //               commit 64 MiB (any ROM up to 64 MiB).
-    //   0x23E00000  kseg1 MMIO registers (guest 0xA3F00000-0xA4FFFFFF): the
-    //               zeroed pages give "no device present" semantics for raw
-    //               register polls — commit the 18 MiB span.
+    //               64 MiB (any ROM up to 64 MiB).
+    //   0x3FC00000  kseg1 PIF (guest 0xBFC00000) — 4 KiB (one region).
     // Everything else stays reserved-but-unmapped (fail-closed).
     constexpr size_t kRdrAlignment = 0x200000;   // 2 MiB
     constexpr int32_t kRdrMemoryType = 3;
@@ -1271,8 +1282,13 @@ void recomp::start(
         struct BootRegion { size_t offset; size_t size; const char* what; };
         const BootRegion boot_regions[] = {
             { 0x00000000, 0x02000000, "kseg0(rdram+ext+heap)" },  // 32 MiB
-            { 0x30000000, 0x04000000, "kseg1(rom mirror)" },       // 64 MiB
+            { 0x02000000, 0x0E000000, "kseg0(heap grow)" },        // 224 MiB -> 256 MiB total
+            { 0x20000000, 0x04000000, "kseg1(rdram alias)" },      // 64 MiB
             { 0x23E00000, 0x01200000, "kseg1(mmio regs)" },        // 18 MiB
+            { 0x26000000, 0x00100000, "kseg1(leo drive regs)" },   // 1 MiB (-> 2 MiB)
+            { 0x28000000, 0x00010000, "kseg1(sram/flash)" },       // 64 KiB (-> 2 MiB)
+            { 0x30000000, 0x04000000, "kseg1(rom mirror)" },       // 64 MiB
+            { 0x3FC00000, 0x00001000, "kseg1(pif)" },              // 4 KiB (-> 2 MiB)
         };
         for (const BootRegion& r : boot_regions) {
             if (ps4_rdram_commit(rdram, r.offset, r.size, kRdrMemoryType,
@@ -1284,9 +1300,10 @@ void recomp::start(
             }
         }
         psr_trace_now("[rdram] reserved=%zu MiB committed_boot=%zu MiB "
-                      "(was 1024 MiB up front) base=%p",
+                      "(+%zu regions) (was 1024 MiB up front) base=%p",
                       static_cast<size_t>(mem_size) >> 20,
                       g_rdram_committed_total >> 20,
+                      g_rdram_committed_regions,
                       static_cast<void*>(rdram));
     }
 #elif defined(_WIN32)

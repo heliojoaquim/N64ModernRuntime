@@ -51,6 +51,8 @@
 #endif
 
 #include "ultramodern/ultramodern.hpp"
+#include "ultramodern/ps4_trace.hpp"    // psr_trace_now: no-op off-target
+#include "ultramodern/ultra_trace.hpp"  // ring tail on the lookup-miss abort
 
 #include "recomp.h"
 #include "recompiler/context.h"
@@ -2102,6 +2104,57 @@ static uint32_t read_rdram_u32_xor_be_for_diag(uint8_t* rdram, uint32_t vaddr) {
     return value;
 }
 
+// One-line mirror of dump_lookup_addr_classification for the PS4 trace. The
+// FILE* dump below is dead on the console: /app0 is read-only (open_last_error_log
+// fails) and stdio never delivers, so the whole lookup-miss diagnostic used to
+// vanish there. Same contract as the dump: caller holds func_map_mutex (shared).
+static void lookup_addr_classification_line(uint32_t addr, char* out, size_t cap) {
+    if (cap == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (sections_info.code_sections == nullptr) {
+        std::snprintf(out, cap, "no section table");
+        return;
+    }
+    for (const auto& ls : loaded_sections) {
+        const SectionTableEntry& sec = sections_info.code_sections[ls.section_table_index];
+        const uint32_t runtime_base = (uint32_t)ls.loaded_ram_addr;
+        const uint32_t link_base = (uint32_t)sec.ram_addr;
+        if (addr >= runtime_base && addr < runtime_base + sec.size) {
+            std::snprintf(out, cap, "runtime sec=%zu link=0x%08X off=0x%X load_order=%llu",
+                          ls.section_table_index, link_base, addr - runtime_base,
+                          (unsigned long long)get_load_order(ls.section_table_index));
+            return;
+        }
+        if (addr >= link_base && addr < link_base + sec.size) {
+            std::snprintf(out, cap, "link sec=%zu runtime=0x%08X off=0x%X load_order=%llu",
+                          ls.section_table_index, runtime_base, addr - link_base,
+                          (unsigned long long)get_load_order(ls.section_table_index));
+            return;
+        }
+    }
+    std::snprintf(out, cap, "no loaded code section contains it");
+}
+
+// Last N events of the always-on runtime ring, for the console trace. Same API
+// the crash handler uses (lock-free, no allocation).
+static void trace_ultra_ring_tail(const char* tag, int max_events) {
+    const uint64_t widx = recomp_ultra_trace_write_idx();
+    const uint64_t first = widx > (uint64_t)max_events ? widx - (uint64_t)max_events : 0;
+    psr_trace_now("[lookup] %s ring tail %llu..%llu of %llu", tag,
+                  (unsigned long long)first, (unsigned long long)widx, (unsigned long long)widx);
+    for (uint64_t i = first; i < widx; ++i) {
+        recomp_ultra_trace_event ev{};
+        const int fresh = recomp_ultra_trace_get(i, &ev);
+        psr_trace_now("[lookup] ring #%llu %llums t%u %s pc=%08x a0=%08x a1=%08x%s",
+                      (unsigned long long)ev.seq, (unsigned long long)ev.ms,
+                      (unsigned)ev.thread_id, ev.name,
+                      (unsigned)ev.pc, (unsigned)ev.a0, (unsigned)ev.a1,
+                      fresh ? "" : " (stale)");
+    }
+}
+
 static void dump_lookup_addr_classification(FILE* f, uint32_t addr) {
     if (f == nullptr || sections_info.code_sections == nullptr) {
         return;
@@ -3837,6 +3890,13 @@ static bool jit_tier_enabled() {
 }
 
 static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
+    // Captured before the self-heal/interp tiers can rewrite registers: this is
+    // the return address of the recompiled caller that reached the bad pointer,
+    // i.e. the indirect-call site we need to identify.
+    const uint32_t entry_ra        = (uint32_t)ctx->r31;
+    const uint32_t entry_miss      = (uint32_t)g_last_lookup_miss_addr;
+    const uint32_t entry_self_heal = (uint32_t)g_self_heal_addr;
+
     // ── Interior-return self-heal (tier 2 before the loud abort) ─────────
     // The dominant miss class is a return address interior to a resident
     // fragment function (the tailcall-bubble dispatcher re-enters via
@@ -4173,6 +4233,11 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
                 "[recomp] interpreter could not run 0x%08X (unimplemented op above) "
                 "— aborting\n", (uint32_t)g_self_heal_addr);
             fflush(stderr);
+            // The stderr line above is dead on the console. psr_trace_now carries
+            // the same fact to /data/psr_boot_trace.log; the specific opcode is in
+            // the [interp] lines mirrored from mips_interp.cpp right before this.
+            psr_trace_now("[interp] tier could not run 0x%08X (ra=0x%08X) — aborting",
+                          (uint32_t)g_self_heal_addr, entry_ra);
         }
     }
 
@@ -4186,6 +4251,22 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
     const bool discovery_nonfatal = recomp_interp_discovery_enabled() != 0;
     if (discovery_nonfatal) {
         recomp_capture_interp_target(g_last_lookup_miss_addr);
+    }
+
+    // Console mirror of the miss itself: which address, where it points, and
+    // which recompiled caller produced it. The classification is the one-line
+    // equivalent of the dump below (the dump goes to a file that cannot be
+    // created on /app0 and to stderr, which never delivers on this libc).
+    {
+        char cls[160];
+        {
+            std::shared_lock<std::shared_mutex> lock(func_map_mutex);
+            lookup_addr_classification_line(entry_miss, cls, sizeof(cls));
+        }
+        psr_trace_now("[lookup] MISS addr=0x%08X self_heal=0x%08X caller_ra=0x%08X "
+                      "discovery=%d class=%s",
+                      entry_miss, entry_self_heal, entry_ra,
+                      discovery_nonfatal ? 1 : 0, cls);
     }
 
     fprintf(stderr,
@@ -4274,6 +4355,23 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
             "[discovery] non-fatal: 0x%08X dumped (see last-error log backtrace), "
             "continuing\n", g_last_lookup_miss_addr);
         fflush(stderr);
+    }
+    // Final console line before either exit: the FILE dump above is unreachable
+    // on the console (/app0 read-only, stdio dead), so without this the run ends
+    // with no reason recorded anywhere. The ring tail is the closest thing to a
+    // backtrace we get there — it names the last OS/libultra boundaries crossed.
+    if (discovery_nonfatal) {
+        psr_trace_now("[lookup] MISS continuing (discovery): addr=0x%08X "
+                      "caller=backtrace_via_ring caller_ra=0x%08X self_heal=0x%08X",
+                      entry_miss, entry_ra, entry_self_heal);
+    }
+    else {
+        psr_trace_now("[lookup] MISS aborting: addr=0x%08X caller=backtrace_via_ring "
+                      "caller_ra=0x%08X self_heal=0x%08X",
+                      entry_miss, entry_ra, entry_self_heal);
+    }
+    trace_ultra_ring_tail("MISS", 16);
+    if (discovery_nonfatal) {
         return;
     }
     std::abort();

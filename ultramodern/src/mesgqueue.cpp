@@ -82,6 +82,9 @@ static int g_vi_post_n = 0;
 static int g_vi_drain_n = 0;
 static int g_vi_send_n = 0;
 static uint64_t g_vi_wakes = 0;   // receivers actually woken by do_send
+static int g_vi_requeue_n = 0;    // rate limit for the requeue trace (P-05b)
+static uint32_t g_last_wake_mq = 0;      // last queue a receiver was woken on (P-05a)
+static int32_t g_last_wake_thread = -1;  // ...and the guest thread id
 #endif
 
 // Unified post-mortem dump (src/main/post_mortem.cpp) — called from
@@ -303,6 +306,9 @@ extern "C" uint64_t ultramodern_vi_wakes(void) {
 extern "C" uint32_t ultramodern_external_pending_count(void) {
     return g_external_pending.load(std::memory_order_relaxed);
 }
+// P-05a: what the last do_send wake actually touched (queue + receiver id).
+extern "C" uint32_t ultramodern_last_wake_mq(void) { return g_last_wake_mq; }
+extern "C" int32_t ultramodern_last_wake_thread(void) { return g_last_wake_thread; }
 #endif
 
 bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block);
@@ -364,7 +370,12 @@ static std::atomic<uint64_t> g_external_requeues{0};
 // single-message pumps (wait_for_external_message[_timed], used by the monitor
 // pump and by the empty-queue waiter) used to ignore do_send's result and lose
 // reliable completions.
+//
+// QA P-04: the policy change is __ORBIS__-ONLY. On the desktop these pumps are
+// reached from pause_self in the game's own code, and the original behaviour
+// (send once, ignore the result) is preserved bit for bit.
 static void deliver_or_requeue(RDRAM_ARG QueuedMessage& m) {
+#if defined(__ORBIS__)
     if (do_send(PASS_RDRAM m.mq, m.mesg, m.jam, false)) {
         return;
     }
@@ -372,7 +383,21 @@ static void deliver_or_requeue(RDRAM_ARG QueuedMessage& m) {
         external_messages.enqueue(m);
         g_external_pending.fetch_add(1, std::memory_order_relaxed);
         g_external_requeues.fetch_add(1, std::memory_order_relaxed);
+        // P-05b: make the failed delivery visible (rate limited).
+        if (vi_trace_due(&g_vi_requeue_n)) {
+            psr_trace_now("[vi] requeue mq=%08x reliable=1 pending=%u (target full)",
+                          (unsigned)m.mq,
+                          (unsigned)g_external_pending.load(std::memory_order_relaxed));
+        }
+        return;
     }
+    if (vi_trace_due(&g_vi_requeue_n)) {
+        psr_trace_now("[vi] requeue mq=%08x reliable=0 (coalescible dropped, target full)",
+                      (unsigned)m.mq);
+    }
+#else
+    do_send(PASS_RDRAM m.mq, m.mesg, m.jam, false);
+#endif
 }
 
 void dequeue_external_messages(RDRAM_ARG1) {
@@ -668,6 +693,8 @@ bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block) {
 #if defined(__ORBIS__)
         // The only place a parked receiver actually gets handed to the scheduler.
         __atomic_add_fetch(&g_vi_wakes, 1, __ATOMIC_RELAXED);
+        g_last_wake_mq = (uint32_t)mq_;
+        g_last_wake_thread = (int32_t)TO_PTR(OSThread, woken)->id;
         if (vi_trace_due(&g_vi_send_n)) {
             psr_trace_now("[vi] wake mq=%08x thread=%d wakes=%llu", (unsigned)mq_,
                           (int)TO_PTR(OSThread, woken)->id,

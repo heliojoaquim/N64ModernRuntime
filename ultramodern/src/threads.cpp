@@ -11,6 +11,9 @@
 #include "ultramodern/scheduler_tick.hpp"
 #include "ultramodern/ps4_trace.hpp"
 #if defined(__ORBIS__)
+#include <chrono>   // idle-wait watchdog (P-06)
+#endif
+#if defined(__ORBIS__)
 #include "ultramodern/ultra_trace.hpp"  // ring dump at the NoRunnable throw
 #include <cerrno>
 #include <cstdlib>   // std::abort at the handoff limit
@@ -70,8 +73,17 @@ static bool empty_wait_trace_due() {
     const int v = __atomic_add_fetch(&g_empty_wait_laps, 1, __ATOMIC_RELAXED);
     return v <= 8 || (v & 63) == 0;
 }
+// P-02/P-06 bounds for the empty-queue wait: a hard lap cap (covers a hot spin on
+// a reliable message that keeps failing to land) and a wall-clock idle limit
+// (covers a cold wait where nothing is ever posted).
+constexpr int kEmptyWaitMaxStallLaps = 200;
+constexpr long long kEmptyWaitIdleLimitMs = 30000;
+static int g_switch_count = 0;  // context switches, for the progress marker (P-05c)
 // Defined in mesgqueue.cpp.
 extern "C" uint32_t ultramodern_external_pending_count(void);
+extern "C" uint64_t ultramodern_vi_wakes(void);
+extern "C" uint32_t ultramodern_last_wake_mq(void);
+extern "C" int32_t ultramodern_last_wake_thread(void);
 // Defined in mesgqueue.cpp: threads parked inside a blocking osRecvMesg right now.
 extern "C" int psr_guest_blocked_on_recv(void);
 // ...and whether the CALLING thread is one of them (it is, at the throw site: it
@@ -507,29 +519,79 @@ void run_next_thread(RDRAM_ARG1) {
         if (self == nullptr) {
             no_runnable_throw(PASS_RDRAM1);
         }
+        // P-01 (QA HIGH): a thread that has ALREADY cleared its own context is
+        // ending its body (run_game_thread tail). That is not a destroy, and
+        // re-entering osDestroyThread(NULLPTR) here threw thread_terminated with
+        // no handler above it (the tail call is outside the body's try) =>
+        // std::terminate. Return instead: the caller runs its normal end-of-body
+        // path (context teardown + cleanup_thread). The monitor pump is the
+        // backstop that wakes whoever is still parked.
+        if (self->context == nullptr) {
+            return;
+        }
         if (__atomic_exchange_n(&g_empty_wait_announced, 1, __ATOMIC_RELAXED) == 0) {
             psr_trace_now("[sched] all guests parked - waiting for host events "
                           "(the thrower becomes the pump), thread=%d parked_recv=%d pending=%u",
                           self->id, psr_guest_blocked_on_recv(),
                           (unsigned)ultramodern_external_pending_count());
         }
+        const auto idle_start = std::chrono::steady_clock::now();
+        int stall_laps = 0;
         for (;;) {
             const uint32_t pending_before = ultramodern_external_pending_count();
+            const uint64_t wakes_before = ultramodern_vi_wakes();
             // Blocks up to 100 ms; returns as soon as one host message is
             // delivered (do_send, which queues a parked receiver if it has one).
             ultramodern::wait_for_external_message_timed(PASS_RDRAM1, 100);
-            const uint32_t pending_after = ultramodern_external_pending_count();
             if (!ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue)) {
                 break;  // somebody is runnable: normal handoff below
             }
-            // Destroyed while waiting: propagate the standard termination path.
+            // Destroyed by someone ELSE while waiting (our own context was not
+            // null on entry): the standard termination path applies.
             if (self->context == nullptr) {
                 osDestroyThread(PASS_RDRAM NULLPTR);
             }
-            if (empty_wait_trace_due()) {
-                psr_trace_now("[sched] empty-queue wait: drained=%d pending=%d "
-                              "(waiting for host events)",
-                              pending_after != pending_before ? 1 : 0, (unsigned)pending_after);
+            const uint32_t pending_after = ultramodern_external_pending_count();
+            const uint64_t wakes_after = ultramodern_vi_wakes();
+            const bool woke = (wakes_after != wakes_before);
+            const bool delivered = woke || (pending_after != pending_before);
+            if (delivered) {
+                stall_laps = 0;
+                if (woke && empty_wait_trace_due()) {
+                    psr_trace_now("[sched] waiter delivered mq=%08x woke thread=%d (wakes=%llu)",
+                                  (unsigned)ultramodern_last_wake_mq(),
+                                  (int)ultramodern_last_wake_thread(),
+                                  (unsigned long long)wakes_after);
+                }
+            }
+            else {
+                // P-02 (QA HIGH): a RELIABLE message whose target queue is full (or
+                // whose mq is corrupt) is re-queued by deliver_or_requeue, so the
+                // next timed wait returns immediately and this loop would spin hot
+                // forever with no evidence. Back off progressively and bound it.
+                ++stall_laps;
+                if (stall_laps > 4) {
+                    sched_yield();
+                }
+                if (stall_laps > 8) {
+                    const uint32_t backoff_ms =
+                        (stall_laps < 50) ? (uint32_t)stall_laps : 50u;
+                    ultramodern::sleep_milliseconds(backoff_ms);
+                }
+                if (empty_wait_trace_due()) {
+                    psr_trace_now("[sched] empty-queue wait: drained=0 pending=%d laps=%d "
+                                  "(waiting for host events)", (unsigned)pending_after, stall_laps);
+                }
+            }
+            // P-02/P-06 (QA HIGH/MEDIUM): never spin (hot or cold) without a bound.
+            const long long idle_ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - idle_start).count();
+            if (stall_laps >= kEmptyWaitMaxStallLaps || idle_ms >= kEmptyWaitIdleLimitMs) {
+                psr_trace_now("[sched] idle-wait watchdog: laps=%d idle=%lldms pending=%u wakes=%llu "
+                              "- no host event became runnable; dumping census+ring and aborting",
+                              stall_laps, idle_ms, (unsigned)pending_after,
+                              (unsigned long long)wakes_after);
+                no_runnable_throw(PASS_RDRAM1);  // dumps census + ring tail, then throws
             }
         }
     }
@@ -545,6 +607,12 @@ void run_next_thread(RDRAM_ARG1) {
     ultramodern::scheduler_trace_mark(PASS_RDRAM 125, ultramodern::running_queue, to_run_);
 #if defined(__ORBIS__)
     psr_trace("[thr] next=%d", to_run->id);
+    // P-05c: a progress marker independent of the delivery path, so a run shows the
+    // game still advancing (context switches) even between [vi] deliveries.
+    const int switches = __atomic_add_fetch(&g_switch_count, 1, __ATOMIC_RELAXED);
+    if ((switches & 255) == 0) {
+        psr_trace_now("[sched] progress: switches=%d (last thread=%d)", switches, to_run->id);
+    }
 #endif
     debug_printf("[Scheduling] Handing control to thread %d\n", to_run->id);
 #if defined(__ORBIS__)
@@ -630,7 +698,27 @@ static void run_game_thread(RDRAM_ARG PTR(OSThread) self_, PTR(thread_func_t) en
     // advance to the next runnable thread.
     if (self->context == ctx) {
         self->context = nullptr;
+#if defined(__ORBIS__)
+        // P-01 (QA HIGH): this call is OUTSIDE the body's try/catch, so anything
+        // it throws used to escape run_game_thread with no handler above it and
+        // hit std::terminate. The waiter now returns instead of throwing when it
+        // sees a cleared context, but keep the catch as a hard stop: a thread that
+        // is ending must always reach cleanup_thread() below.
+        try {
+            run_next_thread(PASS_RDRAM1);
+        }
+        catch (ultramodern::thread_terminated&) {
+            // End of body: nothing to hand off to.
+        }
+        catch (const std::runtime_error& err) {
+            // Fail-closed path (no runnable threads / idle watchdog): the census and
+            // ring tail are already in the trace; terminate is the documented dest.
+            psr_trace_now("[thr] end-of-body NoRunnable: %s (thread=%d)", err.what(), self->id);
+            throw;
+        }
+#else
         run_next_thread(PASS_RDRAM1);
+#endif
     }
 
 #if defined(__ORBIS__)

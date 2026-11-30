@@ -13,6 +13,7 @@
 #if defined(__ORBIS__)
 #include "ultramodern/ultra_trace.hpp"  // ring dump at the NoRunnable throw
 #include <cerrno>
+#include <cstdlib>   // std::abort at the handoff limit
 #include <sched.h>
 #endif
 
@@ -41,10 +42,22 @@ extern "C" void bootproc();
 // initialized on purpose (a function-local static with a dynamic initializer
 // needs a guard, and this libc++abi's guard aborts on first acquire from a
 // fresh pthread — see ps4_trace.hpp).
-static int g_thr_created = 0;   // osCreateThread calls
-static int g_thr_started = 0;   // osStartThread calls
-static int g_thr_exited = 0;    // guest bodies that returned/terminated
-static int g_no_runnable_count = 0;  // how many times the queue was found empty
+//
+// QA-6L-03: the identity "started - exited - 1 == parked" has KNOWN exceptions,
+// so the throw line prints RAW counters and does not evaluate it:
+//   * a thread destroyed before osStartThread increments `exited` without
+//     `started` — counted separately in `destroyed_before_start`;
+//   * a thread parked inside osStopThread is alive and outside parked_recv —
+//     counted separately in `stop_self`;
+//   * osStartThread can be called again for a stopped thread, so `started` can
+//     exceed `created`.
+// Anything left over after those three are accounted for is the real gap.
+static int g_thr_created = 0;                 // cumulative osCreateThread calls
+static int g_thr_started = 0;                 // cumulative osStartThread calls
+static int g_thr_exited = 0;                  // cumulative host threads that reached the end
+static int g_thr_destroyed_before_start = 0;  // cumulative subset of exited: body never ran
+static int g_thr_stop_self = 0;               // cumulative osStopThread(self) parks
+static int g_no_runnable_count = 0;           // times the running queue was empty
 // Defined in mesgqueue.cpp: threads parked inside a blocking osRecvMesg right now.
 extern "C" int psr_guest_blocked_on_recv(void);
 // ...and whether the CALLING thread is one of them (it is, at the throw site: it
@@ -62,28 +75,34 @@ extern "C" int psr_guest_self_parked_on_recv(void);
 // sites ignored it (QA C6). A false means the underlying sem_wait failed — the
 // vendored POSIX wrapper already retries EINTR, so it is a persistent failure,
 // not a signal — and the caller went on to run guest code WITHOUT the baton.
-static int g_baton_owner = -1;      // guest thread id allowed to execute, -1 = free
+//
+// QA-6L-05: the token is the guest OSThread POINTER, not OSThread->id. An OSId
+// is assigned by the game and can be reused by another live thread (silently
+// accepted as a re-claim), and id 0xFFFFFFFF would have skipped the claim
+// entirely. 0 is NULLPTR, i.e. "free".
+//
+// QA-6L-09 (documented limitation): this detects two threads CLAIMING at once.
+// Between a release and the target's claim the owner is free by construction, so
+// a releaser that keeps running guest code is not visible here.
+static int32_t g_baton_owner = 0;   // guest OSThread pointer allowed to execute, 0 = free
 static int g_baton_violations = 0;
 static int g_handoff_false = 0;     // wait() returned false (any site)
 
-static int baton_self_id(RDRAM_ARG1) {
-    PTR(OSThread) self = ultramodern::this_thread();
-    if (self == NULLPTR) {
-        return -1;
-    }
-    return (int)TO_PTR(OSThread, self)->id;
+static int32_t baton_self() {
+    // this_thread() is the thread_local guest pointer; no rdram needed.
+    return (int32_t)ultramodern::this_thread();
 }
 
 static void baton_release() {
-    __atomic_store_n(&g_baton_owner, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_baton_owner, 0, __ATOMIC_RELEASE);
 }
 
-static void baton_claim(RDRAM_ARG const char* site) {
-    const int me = baton_self_id(PASS_RDRAM1);
-    if (me < 0) {
-        return;
+static void baton_claim(const char* site) {
+    const int32_t me = baton_self();
+    if (me == 0) {
+        return;  // primordial/host thread: not part of the guest baton
     }
-    int expected = -1;
+    int32_t expected = 0;
     if (__atomic_compare_exchange_n(&g_baton_owner, &expected, me, false,
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
         return;
@@ -93,26 +112,47 @@ static void baton_claim(RDRAM_ARG const char* site) {
     }
     const int n = __atomic_add_fetch(&g_baton_violations, 1, __ATOMIC_RELAXED);
     if (n <= 32 || (n & 1023) == 0) {
-        psr_trace_now("[baton] VIOLATION owner=%d new=%d site=%s count=%d",
-                      expected, me, site, n);
+        psr_trace_now("[baton] VIOLATION owner=%08x new=%08x site=%s count=%d",
+                      (unsigned)expected, (unsigned)me, site, n);
     }
     // Take it anyway: the log records the breach, the run continues with the
     // newest claimant rather than deadlocking on a detector.
     __atomic_store_n(&g_baton_owner, me, __ATOMIC_RELEASE);
 }
 
-// wait() until the baton is actually taken. Never returns on a false without
-// recording it: errno right after the failed wait says WHY (EINVAL/EDEADLK/...).
+// wait() until the baton is actually taken.
+//
+// QA-6L-01: the retry is BOUNDED. Retrying is safe (a failed wait restores the
+// semaphore count, so no token is consumed), but an unbounded retry turns a
+// broken semaphore into a silent HANG — no ring dump, no crash handler — which
+// is worse than the concurrent execution it was meant to replace. On exhaustion
+// the line below runs first and then abort() fires our SIGABRT handler, which
+// dumps the ring tail and the stack, so the trace names the site that stalled.
+//
+// ⚠ NOT covered, and deliberately not fixed here (vendored file, see commit):
+// details::Semaphore::signal() spins as `while (sem_post(&m_sema) == -1);`
+// (lightweightsemaphore.h:245 and :252) with no log and no bound, and
+// waitWithPartialSpinning has two silent inner loops (:302-309, :333-340). A
+// sem_post that fails forever hangs before any handoff_wait is reached. Every
+// failure that does reach a wait() is bounded and diagnosed below.
+constexpr int kHandoffMaxAttempts = 5000;
 static void handoff_wait(moodycamel::LightweightSemaphore& sem, const char* site) {
-    int attempt = 0;
-    while (!sem.wait()) {
+    for (int attempt = 0; ; ++attempt) {
+        if (sem.wait()) {
+            return;
+        }
         const int err = errno;
         const int n = __atomic_add_fetch(&g_handoff_false, 1, __ATOMIC_RELAXED);
         if (n <= 32 || (n & 1023) == 0) {
             psr_trace_now("[thrw] handoff wait false: site=%s attempt=%d errno=%d count=%d "
                           "(baton NOT taken - retrying)", site, attempt, err, n);
         }
-        ++attempt;
+        if (attempt + 1 >= kHandoffMaxAttempts) {
+            psr_trace_now("[thrw] handoff ABORT: site=%s attempts=%d errno=%d count=%d "
+                          "- the baton was never taken; aborting so the crash handler "
+                          "dumps ring+stack", site, attempt + 1, err, n);
+            std::abort();
+        }
         sched_yield();
     }
 }
@@ -285,7 +325,7 @@ void wait_for_resumed(RDRAM_ARG UltraThreadContext* thread_context) {
 #if defined(__ORBIS__)
     // Claimed after the destroy check: a thread woken only to die must not take
     // the baton on its way out.
-    baton_claim(PASS_RDRAM1, "resume");
+    baton_claim("resume");
 #endif
     {
 #ifdef N64_COSIM
@@ -319,26 +359,25 @@ void run_next_thread(RDRAM_ARG1) {
         {
             OSThread* blocked = TO_PTR(OSThread, ultramodern::this_thread());
             const int occurrence = __atomic_add_fetch(&g_no_runnable_count, 1, __ATOMIC_RELAXED);
-            const int parked = psr_guest_blocked_on_recv();
-            const int self_parked = psr_guest_self_parked_on_recv();
+            // RAW counters only (QA-6L-03): no derived identity is evaluated here,
+            // because it has known exceptions (destroyed_before_start, stop_self,
+            // a thread started twice). See the census comment at the top.
             psr_trace_now("[thr] THROW NoRunnable #%d blocked_thread=%d pri=%d state=%d "
                           "queue=%08x queued=0 created=%d started=%d exited=%d "
-                          "parked_recv=%d self_parked=%d parked_excl_self=%d "
-                          "baton_owner=%d baton_violations=%d handoff_false=%d",
+                          "destroyed_before_start=%d stop_self=%d "
+                          "parked_recv=%d self_parked=%d "
+                          "baton_owner=%08x baton_violations=%d handoff_false=%d",
                           occurrence,
                           blocked ? blocked->id : -1,
                           blocked ? (int)blocked->priority : -1,
                           blocked ? (int)blocked->state : -1,
                           blocked ? (uint32_t)blocked->queue : 0u,
                           g_thr_created, g_thr_started, g_thr_exited,
-                          parked, self_parked, parked - self_parked,
-                          __atomic_load_n(&g_baton_owner, __ATOMIC_RELAXED),
+                          g_thr_destroyed_before_start, g_thr_stop_self,
+                          psr_guest_blocked_on_recv(), psr_guest_self_parked_on_recv(),
+                          (unsigned)__atomic_load_n(&g_baton_owner, __ATOMIC_RELAXED),
                           __atomic_load_n(&g_baton_violations, __ATOMIC_RELAXED),
                           __atomic_load_n(&g_handoff_false, __ATOMIC_RELAXED));
-            // Identity that holds for a HEALTHY park of every guest thread:
-            //     started - exited - 1 == parked_excl_self
-            // A gap means a thread is neither running nor waiting on a message
-            // (lost handoff); a negative gap means the census is wrong.
             dump_ultra_trace_tail(32);
         }
 #endif
@@ -378,7 +417,7 @@ static void run_game_thread(RDRAM_ARG PTR(OSThread) self_, PTR(thread_func_t) en
     OSThread* self = TO_PTR(OSThread, self_);
     debug_printf("[Thread] Thread created: %d\n", self->id);
 #if defined(__ORBIS__)
-    psr_trace("[thr] host created id=%d pri=%d", self->id, self->priority);
+    psr_trace_now("[thr] host created id=%d pri=%d", self->id, self->priority);
 #endif
 
     // Publish our identity into thread-local state before anything the scheduler can observe.
@@ -404,8 +443,8 @@ static void run_game_thread(RDRAM_ARG PTR(OSThread) self_, PTR(thread_func_t) en
     // arrived while we were parked clears it.
     if (self->context == ctx) {
 #if defined(__ORBIS__)
-        psr_trace("[thr] body enter id=%d", self->id);
-        baton_claim(PASS_RDRAM1, "entry");
+        psr_trace_now("[thr] body enter id=%d", self->id);
+        baton_claim("entry");
 #else
         debug_printf("[Thread] Thread started: %d\n", self->id);
 #endif
@@ -418,9 +457,15 @@ static void run_game_thread(RDRAM_ARG PTR(OSThread) self_, PTR(thread_func_t) en
     else {
         debug_printf("[Thread] Thread destroyed before being started: %d\n", self->id);
 #if defined(__ORBIS__)
-        // Destroyed from outside: this path hands nothing off, so the baton has to
-        // be released here or the next claimant would be reported as a violation.
-        baton_release();
+        // QA-6L-02: this path must NOT touch the baton. The destroy check in
+        // wait_for_resumed throws thread_terminated BEFORE the claim, so this
+        // thread never owned it; releasing here would wipe the owner of the
+        // destroyer, which is still executing (osDestroyThread does not hand the
+        // baton over). The previous release here was a false negative generator.
+        // If the thread *had* been running when it was destroyed, the owner stays
+        // pointing at it and the next claim reports the anomaly instead of
+        // hiding it.
+        __atomic_add_fetch(&g_thr_destroyed_before_start, 1, __ATOMIC_RELAXED);
 #endif
     }
 
@@ -444,7 +489,7 @@ extern "C" void osStartThread(RDRAM_ARG PTR(OSThread) t_) {
     debug_printf("[os] Start Thread %d\n", t->id);
 #if defined(__ORBIS__)
     __atomic_add_fetch(&g_thr_started, 1, __ATOMIC_RELAXED);
-    psr_trace("[thr] start id=%d in_game=%d", t->id, thread_self != NULLPTR ? 1 : 0);
+    psr_trace_now("[thr] start id=%d in_game=%d", t->id, thread_self != NULLPTR ? 1 : 0);
 #endif
 
     if (thread_self) {
@@ -469,7 +514,11 @@ extern "C" void osCreateThread(RDRAM_ARG PTR(OSThread) t_, OSId id, PTR(thread_f
     debug_printf("[os] Create Thread %d\n", id);
 #if defined(__ORBIS__)
     __atomic_add_fetch(&g_thr_created, 1, __ATOMIC_RELAXED);
-    psr_trace("[thr] create id=%d pri=%d", id, pri);
+    // QA-6L-06: these four lines are the evidence that the handoff invariant
+    // holds (or not), so they must not disappear when the psr_trace budget is
+    // spent. They are bounded by the number of threads, so uncapped is safe;
+    // "[thr] next=" stays budgeted because it is per context switch.
+    psr_trace_now("[thr] create id=%d pri=%d", id, pri);
 #endif
     OSThread *t = TO_PTR(OSThread, t_);
 
@@ -509,6 +558,11 @@ extern "C" void osStopThread(RDRAM_ARG PTR(OSThread) t_) {
     }
     // The only supported case is a thread stopping itself (arg null or thread_self).
     if (t_ == thread_self) {
+#if defined(__ORBIS__)
+        // QA-6L-03: this park is alive but NOT in parked_recv (it never enters
+        // do_recv), so the census counts it separately.
+        __atomic_add_fetch(&g_thr_stop_self, 1, __ATOMIC_RELAXED);
+#endif
         ultramodern::run_next_thread_and_wait(PASS_RDRAM1);
     }
     else {

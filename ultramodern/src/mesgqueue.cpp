@@ -31,10 +31,41 @@
 // Guest threads parked inside a blocking osRecvMesg right now. Constant-init
 // (namespace scope) so no guard is emitted; read by the NoRunnable throw in
 // threads.cpp through psr_guest_blocked_on_recv().
+//
+// QA C3: the counter is RAII-scoped, not incremented by hand. A thread that is
+// destroyed while parked (wait_for_resumed re-enters osDestroyThread and throws
+// thread_terminated) or that leaves through the NoRunnable throw still
+// decrements, so the count cannot drift upward over a run.
+//
+// QA C3a: the thread that throws is COUNTED here (it incremented before handing
+// off) while no longer being parked, so the throw site also reads tls flag and
+// reports `parked_excl_self`. The invariant is:
+//     started - exited - 1 == parked_recv - self_parked
 static int g_blocked_on_recv = 0;
+// Constant-initialized thread_local: no guard (see ps4_trace.hpp).
+static thread_local int tls_parked_on_recv = 0;
+
 extern "C" int psr_guest_blocked_on_recv(void) {
     return __atomic_load_n(&g_blocked_on_recv, __ATOMIC_RELAXED);
 }
+
+// 1 while the CALLING thread is inside the blocking receive loop.
+extern "C" int psr_guest_self_parked_on_recv(void) {
+    return tls_parked_on_recv;
+}
+
+struct BlockedRecvGuard {
+    BlockedRecvGuard() {
+        __atomic_add_fetch(&g_blocked_on_recv, 1, __ATOMIC_RELAXED);
+        tls_parked_on_recv = 1;
+    }
+    ~BlockedRecvGuard() {
+        tls_parked_on_recv = 0;
+        __atomic_sub_fetch(&g_blocked_on_recv, 1, __ATOMIC_RELAXED);
+    }
+    BlockedRecvGuard(const BlockedRecvGuard&) = delete;
+    BlockedRecvGuard& operator=(const BlockedRecvGuard&) = delete;
+};
 #endif
 
 // Unified post-mortem dump (src/main/post_mortem.cpp) — called from
@@ -585,15 +616,11 @@ bool do_recv(RDRAM_ARG PTR(OSMesgQueue) mq_, PTR(OSMesg) msg_, bool block) {
 #endif
             ultramodern::thread_queue_insert(PASS_RDRAM GET_MEMBER(OSMesgQueue, mq_, blocked_on_recv), ultramodern::this_thread());
 #if defined(__ORBIS__)
-            // Counted for the NoRunnable throw: "started - exited - parked_recv" is
-            // the number of guest threads that are neither running nor waiting on a
-            // message, which is what tells a healthy park apart from a lost handoff.
-            __atomic_add_fetch(&g_blocked_on_recv, 1, __ATOMIC_RELAXED);
+            // RAII: the count is released on every exit from the park, including
+            // the thread_terminated unwind of a destroy and the NoRunnable throw.
+            BlockedRecvGuard blocked_recv_guard;
 #endif
             ultramodern::run_next_thread_and_wait(PASS_RDRAM1);
-#if defined(__ORBIS__)
-            __atomic_sub_fetch(&g_blocked_on_recv, 1, __ATOMIC_RELAXED);
-#endif
         }
     }
 

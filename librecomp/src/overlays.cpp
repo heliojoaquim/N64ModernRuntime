@@ -288,12 +288,87 @@ static bool is_hle_pinned(int32_t addr) {
     return false;
 }
 
+// ── Self-heal HOT CACHE (T1) ────────────────────────────────────────────────
+// The trampoline's self-heal resolves an interior miss to an enclosing resident
+// function EVERY call: find_resident_enclosing_function takes the func_map shared
+// lock, and the trampoline also does the rate-limit/classification/ring/trace
+// work. In the game's hot loop that same address is dispatched thousands of times
+// per frame (5 fps = this path). This cache stores the resolved DECISION (host
+// function + dispatch entry target) keyed by miss address, consulted at the very
+// top of the trampoline BEFORE any lock/classify/trace. A generation counter
+// invalidates the whole cache in O(1) whenever a section's func_map entry is
+// erased (unload/eviction/reload — func_map_erase_addr). Constant-init arrays of
+// atomics: zero guards.
+#if defined(__ORBIS__)
+constexpr uint32_t kSelfHealSlots = 512;                       // power of two
+// Plain arrays + __atomic builtins (constant-init zero, lock-free, zero guards);
+// a std::atomic array could carry a non-trivial initializer.
+static uint32_t g_selfheal_gen = 0;
+static uint32_t g_selfheal_key[kSelfHealSlots] = {};      // 0 = empty
+static uint32_t g_selfheal_entry[kSelfHealSlots] = {};    // dispatch target
+static uintptr_t g_selfheal_host[kSelfHealSlots] = {};    // recomp_func_t*
+static uint32_t g_selfheal_slotgen[kSelfHealSlots] = {};  // gen at insert
+static uint64_t g_selfheal_hits = 0;
+static uint64_t g_selfheal_misses = 0;
+
+static inline uint32_t selfheal_slot(uint32_t a) {
+    return (a * 2654435761u) & (kSelfHealSlots - 1);
+}
+
+static bool selfheal_cache_lookup(uint32_t addr, recomp_func_t*& host, uint32_t& entry) {
+    const uint32_t gen = __atomic_load_n(&g_selfheal_gen, __ATOMIC_ACQUIRE);
+    uint32_t idx = selfheal_slot(addr);
+    for (uint32_t probe = 0; probe < 8; ++probe) {
+        const uint32_t key = __atomic_load_n(&g_selfheal_key[idx], __ATOMIC_ACQUIRE);
+        if (key == 0) {
+            return false;  // empty slot: linear probe ends here
+        }
+        if (key == addr &&
+            __atomic_load_n(&g_selfheal_slotgen[idx], __ATOMIC_RELAXED) == gen) {
+            host = reinterpret_cast<recomp_func_t*>(
+                __atomic_load_n(&g_selfheal_host[idx], __ATOMIC_RELAXED));
+            entry = __atomic_load_n(&g_selfheal_entry[idx], __ATOMIC_RELAXED);
+            return true;
+        }
+        idx = (idx + 1) & (kSelfHealSlots - 1);
+    }
+    return false;
+}
+
+static void selfheal_cache_insert(uint32_t addr, recomp_func_t* host, uint32_t entry) {
+    const uint32_t gen = __atomic_load_n(&g_selfheal_gen, __ATOMIC_ACQUIRE);
+    uint32_t idx = selfheal_slot(addr);
+    for (uint32_t probe = 0; probe < 8; ++probe) {
+        const uint32_t key = __atomic_load_n(&g_selfheal_key[idx], __ATOMIC_RELAXED);
+        if (key == addr || key == 0) {
+            break;
+        }
+        idx = (idx + 1) & (kSelfHealSlots - 1);
+    }
+    __atomic_store_n(&g_selfheal_entry[idx], entry, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_selfheal_host[idx], reinterpret_cast<uintptr_t>(host),
+                     __ATOMIC_RELAXED);
+    __atomic_store_n(&g_selfheal_slotgen[idx], gen, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_selfheal_key[idx], addr, __ATOMIC_RELEASE);  // publish last
+}
+
+static void selfheal_cache_invalidate() {
+    __atomic_add_fetch(&g_selfheal_gen, 1, __ATOMIC_ACQ_REL);
+}
+#endif
+
 // Single choke point for func_map removals: pinned HLE wrappers are never evicted.
 static void func_map_erase_addr(int32_t addr) {
     if (is_hle_pinned(addr)) {
         return;
     }
     func_map.erase(addr);
+#if defined(__ORBIS__)
+    // A section's func_map entry went away (unload / eviction / reload): any
+    // self-heal decision derived from it (host function / dispatch target) is now
+    // stale, so invalidate the hot cache in O(1).
+    selfheal_cache_invalidate();
+#endif
 }
 
 static uint32_t frag_range_erase(uint32_t base, uint32_t size) {
@@ -4252,6 +4327,46 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
     const uint32_t entry_miss      = (uint32_t)g_last_lookup_miss_addr;
     const uint32_t entry_self_heal = (uint32_t)g_self_heal_addr;
 #if defined(__ORBIS__)
+    // ── Self-heal HOT CACHE (T1): FIRST thing, before any lock/classify/trace ──
+    // If this miss address was already resolved by the self-heal tier, dispatch
+    // straight into the enclosing recompiled function. The clean hot path does no
+    // func_map lock, no classification, no ring, no trace — just the native call.
+    {
+        recomp_func_t* cached_host = nullptr;
+        uint32_t cached_entry = 0;
+        if (selfheal_cache_lookup(entry_self_heal, cached_host, cached_entry)) {
+            const uint64_t hits =
+                __atomic_add_fetch(&g_selfheal_hits, 1, __ATOMIC_RELAXED);
+            if ((hits % 60000u) == 0u) {
+                psr_trace_now("[selfheal] cache hits=%llu misses=%llu "
+                              "(o hot path está limpo?)",
+                              (unsigned long long)hits,
+                              (unsigned long long)__atomic_load_n(
+                                  &g_selfheal_misses, __ATOMIC_RELAXED));
+            }
+            g_tier_self_heals.fetch_add(1, std::memory_order_relaxed);
+            const uint32_t saved = ctx->dispatch_entry_target;
+            ctx->dispatch_entry_target = cached_entry;
+            ctx->dispatch_entry_rejected = 0;
+            ctx->dispatch_entry_rejected_target = 0;
+            cached_host(rdram, ctx);
+            const bool rejected = ctx->dispatch_entry_rejected;
+            ctx->dispatch_entry_target = saved;
+            if (!rejected) {
+                return;  // clean native hot path
+            }
+            // The enclosing function rejected the cached entry (section changed
+            // underneath us): drop the cache and fall through to the normal tiers.
+            ctx->dispatch_entry_rejected = 0;
+            ctx->dispatch_entry_rejected_target = 0;
+            selfheal_cache_invalidate();
+        }
+        else {
+            __atomic_add_fetch(&g_selfheal_misses, 1, __ATOMIC_RELAXED);
+        }
+    }
+#endif
+#if defined(__ORBIS__)
     // (1) The GUEST's $ra, straight out of the recomp_context (r31 is one of the
     // contiguous GPR fields — the same layout mips_interp.cpp walks with
     // `gpr* R = &ctx->r0`). A tail call (`jr $t9` with $t9 = 0) never writes $ra,
@@ -4349,8 +4464,9 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
             // normally (dispatch_entry_target = 0). Release the func_map
             // lock before calling host — it may re-enter get_function.
             const uint32_t saved = ctx->dispatch_entry_target;
-            ctx->dispatch_entry_target =
+            const uint32_t entry_target =
                 (link_target == func_start_link) ? 0u : link_target;
+            ctx->dispatch_entry_target = entry_target;
             ctx->dispatch_entry_rejected = 0;
             ctx->dispatch_entry_rejected_target = 0;
             host(rdram, ctx);
@@ -4386,6 +4502,11 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
                 // not recovered here; continue to the lower tiers.
             } else {
                 ctx->dispatch_entry_target = saved;
+#if defined(__ORBIS__)
+                // Accepted native dispatch: cache the decision so the next call to
+                // this same miss address skips the lock/classify/trace entirely.
+                selfheal_cache_insert(addr, host, entry_target);
+#endif
                 return;
             }
         }
@@ -6037,6 +6158,22 @@ extern "C" recomp_func_t * get_function(int32_t addr) {
         g_last_lookup_miss_addr = addr;
         g_self_heal_addr = (uint32_t)addr;
         return unhandled_lookup_trampoline;
+    }
+#endif
+#if defined(__ORBIS__)
+    // Self-heal HOT CACHE (T1): an address the self-heal already resolved is NOT
+    // in func_map (that is exactly why it misses) and its native dispatch decision
+    // is cached. Return the trampoline WITHOUT taking the func_map shared lock or
+    // the per-address capture path; the trampoline's own cache lookup then
+    // dispatches natively. This keeps the hot loop off every lock and the trace.
+    {
+        recomp_func_t* cached_host = nullptr;
+        uint32_t cached_entry = 0;
+        if (selfheal_cache_lookup((uint32_t)addr, cached_host, cached_entry)) {
+            g_last_lookup_miss_addr = addr;
+            g_self_heal_addr = (uint32_t)addr;
+            return unhandled_lookup_trampoline;
+        }
     }
 #endif
     std::shared_lock<std::shared_mutex> lock(func_map_mutex);

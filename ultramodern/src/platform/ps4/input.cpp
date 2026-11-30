@@ -119,21 +119,17 @@ void refresh_pads_locked() {
         }
 
         OrbisPadData data{};
-        const int32_t result = scePadRead(slot.handle, &data, 1);
+        // scePadReadState returns the CURRENT state: `connected` is meaningful on
+        // the very first call, with no event required. scePadRead (the previous
+        // call) only reports NEW EVENTS, so a pad sitting still returned 0 and the
+        // slot stayed "not connected" until the player moved — and the guest's
+        // osContInit, answered before any event exists, saw no controller at all.
+        // This is the same call the Conker-PS4 port uses.
+        const int32_t result = scePadReadState(slot.handle, &data);
         if (__atomic_exchange_n(&pad_trace_read_done[index], 1, __ATOMIC_RELAXED) == 0) {
-            psr_trace_now("[pad] scePadRead slot=%d rc=%d connected=%d buttons=0x%08X",
+            psr_trace_now("[pad] scePadReadState slot=%d rc=%d connected=%d buttons=0x%08X",
                           index, (int)result, (int)data.connected, (unsigned)data.buttons);
         }
-        // CONVENTION, measured on hardware in run #16: scePadRead returns the number
-        // of NEW EVENTS since the last poll, not a status. A DS4 sitting still
-        // returns 0 (and `data` is left zeroed), which the previous code read as
-        // "pad gone": it closed the handle and reopened it on every poll, and the
-        // guest saw CONT_NO_RESPONSE -> "Controller 1 is not connected".
-        //   rc < 0                 -> real error                -> close
-        //   rc == 0                -> no new event: KEEP the slot as it is (the
-        //                             previous sample in slot.data is still valid)
-        //   rc > 0, connected == 0 -> explicit disconnect       -> close
-        //   rc > 0, connected != 0 -> refresh the sample
         if (result < 0) {
             if (slot.connected &&
                 __atomic_exchange_n(&pad_trace_disc_done[index], 1, __ATOMIC_RELAXED) == 0) {
@@ -142,25 +138,24 @@ void refresh_pads_locked() {
             close_pad_locked(slot);
             continue;
         }
-        if (result == 0) {
-            continue;  // no event: leave connected/data untouched
-        }
-        if (data.connected == 0) {
-            if (slot.connected &&
+
+        const bool was_connected = slot.connected;
+        slot.data = data;
+        slot.connected = (data.connected != 0);
+        if (!slot.connected) {
+            // Present but not connected: keep the handle (never churn it) and only
+            // report the transition.
+            if (was_connected &&
                 __atomic_exchange_n(&pad_trace_disc_done[index], 1, __ATOMIC_RELAXED) == 0) {
-                psr_trace_now("[pad] slot=%d DISCONNECTED (rc=%d connected=0)", index, (int)result);
+                psr_trace_now("[pad] slot=%d DISCONNECTED (state connected=0)", index);
             }
-            close_pad_locked(slot);
             continue;
         }
-
-        if (!slot.connected &&
+        if (!was_connected &&
             __atomic_exchange_n(&pad_trace_conn_done[index], 1, __ATOMIC_RELAXED) == 0) {
             psr_trace_now("[pad] slot=%d CONNECTED (rc=%d buttons=0x%08X)",
                           index, (int)result, (unsigned)data.buttons);
         }
-        slot.data = data;
-        slot.connected = true;
     }
 }
 

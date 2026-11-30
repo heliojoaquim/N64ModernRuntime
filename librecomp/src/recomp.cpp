@@ -729,23 +729,52 @@ void run_thread_function(uint8_t* rdram, uint64_t addr, uint64_t sp, uint64_t ar
 }
 
 #if defined(__ORBIS__)
-// T2: __osPiGetAccess (0x80056840) / __osPiRelAccess (0x80056884) are libultra
-// internals with NO recompiled body. librecomp/src/pi.cpp:264-270 already defines
-// no-op `_recomp` wrappers for the same symbols, BUT the generated call sites do
-// not use them: they emit `LOOKUP_FUNC(0x80056840)` (e.g. funcs_102.c:43128,
-// funcs_136.c:28903, funcs_176.c x7 — the raw bodies of osEPiReadIo /
-// osEPiWriteIo / osCartRomInit), i.e. a DYNAMIC dispatch by vaddr. Those vaddrs
-// are absent from func_map, so the dynamic lookup missed, the interpreter ran the
-// raw libultra bytes (bypassing the HLE) and the JIT tier tried to compile them —
-// that attempt is what emitted the call to address 0 seen in run #12
-// (host_caller inside sljitLir.c).
+// ── T1 (lote 6.M): libultra vaddrs whose _recomp wrapper exists but which are
+// NOT in generated/recomp_overlays.inl (the generator's HLE table).
 //
-// The fix is to put the EXISTING no-op wrappers into func_map at those vaddrs, so
-// the dynamic lookup resolves to them (no new handler, no duplicated semantics).
-// The PI DMA path here is HLE and the guest is cooperatively scheduled, so the PI
-// access semaphore is vestigial; both functions are void/void.
-extern "C" void __osPiGetAccess_recomp(uint8_t* rdram, recomp_context* ctx);
-extern "C" void __osPiRelAccess_recomp(uint8_t* rdram, recomp_context* ctx);
+// The recompiler emits `LOOKUP_FUNC(vaddr)` for these call sites, so the runtime
+// MUST have an entry in func_map or the lookup misses and the interpreter runs the
+// RAW libultra body (bypassing the HLE) — and for the compile-eligible ones the
+// JIT tier tries to compile them (which emitted the call to address 0 seen in run
+// #12). generated/ is read-only, so the table lives here and is registered after
+// the first 1 MB load_overlays.
+extern "C" void __osPiGetAccess_recomp(uint8_t*, recomp_context*);
+extern "C" void __osPiRelAccess_recomp(uint8_t*, recomp_context*);
+extern "C" void __ull_rshift_recomp(uint8_t*, recomp_context*);
+extern "C" void osViRepeatLine_recomp(uint8_t*, recomp_context*);
+extern "C" void osPfsIsPlug_recomp(uint8_t*, recomp_context*);
+extern "C" void osUnmapTLBAll_recomp(uint8_t*, recomp_context*);
+extern "C" void osDpGetCounters_recomp(uint8_t*, recomp_context*);
+extern "C" void osDpSetStatus_recomp(uint8_t*, recomp_context*);
+extern "C" void osSetTime_recomp(uint8_t*, recomp_context*);
+extern "C" void osEPiReadIo_recomp(uint8_t*, recomp_context*);
+extern "C" void osEPiWriteIo_recomp(uint8_t*, recomp_context*);
+extern "C" void osCartRomInit_recomp(uint8_t*, recomp_context*);
+
+struct OrbisHleReg {
+    uint32_t vaddr;          // guest vaddr, cast to int32 at registration
+    recomp_func_t* fn;
+    const char* name;
+};
+
+// osYieldThread (0x800637C0) is DELIBERATELY absent: its wrapper is
+// `assert(false);// osYieldThread(rdram)`, i.e. an unimplemented stub that is a
+// silent no-op under NDEBUG. Registering it would replace the interpreted
+// osYieldThread (which does yield) with nothing. Fix the wrapper first.
+static const OrbisHleReg kOrbisHleRegs[] = {
+    { 0x80056840, __osPiGetAccess_recomp,  "__osPiGetAccess"  },
+    { 0x80056884, __osPiRelAccess_recomp,  "__osPiRelAccess"  },
+    { 0x80057410, __ull_rshift_recomp,     "__ull_rshift"     },
+    { 0x8005b230, osViRepeatLine_recomp,   "osViRepeatLine"   },
+    { 0x8005b2a0, osPfsIsPlug_recomp,      "osPfsIsPlug"      },
+    { 0x8005e0a0, osUnmapTLBAll_recomp,    "osUnmapTLBAll"    },
+    { 0x800623c0, osDpGetCounters_recomp,  "osDpGetCounters"  },
+    { 0x800624d0, osDpSetStatus_recomp,    "osDpSetStatus"    },
+    { 0x800632b0, osSetTime_recomp,        "osSetTime"        },
+    { 0x80063100, osEPiReadIo_recomp,      "osEPiReadIo"      },
+    { 0x80063710, osEPiWriteIo_recomp,     "osEPiWriteIo"     },
+    { 0x80063510, osCartRomInit_recomp,    "osCartRomInit"    },
+};
 #endif
 
 void init(uint8_t* rdram, recomp_context* ctx, gpr entrypoint) {
@@ -756,10 +785,23 @@ void init(uint8_t* rdram, recomp_context* ctx, gpr entrypoint) {
     load_overlays(0x1000, (int32_t)entrypoint, 1024 * 1024);
 
 #if defined(__ORBIS__)
-    // Registered AFTER the first 1 MB load so nothing in that load can replace it
-    // (the generated function table has no entry at these vaddrs anyway).
-    recomp::overlays::add_loaded_function((int32_t)0x80056840, __osPiGetAccess_recomp);
-    recomp::overlays::add_loaded_function((int32_t)0x80056884, __osPiRelAccess_recomp);
+    // Registered AFTER the first 1 MB load so nothing in that load can replace
+    // them (the generated function table has no entry at these vaddrs anyway).
+    {
+        uint32_t registered = 0;
+        for (const OrbisHleReg& e : kOrbisHleRegs) {
+            if (e.fn == nullptr || e.vaddr == 0) {
+                continue;
+            }
+            recomp::overlays::add_loaded_function((int32_t)e.vaddr, e.fn);
+            ++registered;
+        }
+        psr_trace_now("[hle] registered %u libultra vaddrs absent from "
+                      "recomp_overlays.inl (first=%s last=%s)",
+                      (unsigned)registered,
+                      kOrbisHleRegs[0].name,
+                      kOrbisHleRegs[sizeof(kOrbisHleRegs)/sizeof(kOrbisHleRegs[0]) - 1].name);
+    }
 #endif
 
     // Perform the opening 1MB DMA (ROM offset 0x1000 -> physical 0x10001000).

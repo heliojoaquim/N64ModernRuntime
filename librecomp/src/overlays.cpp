@@ -227,8 +227,29 @@ static uint32_t frag_funcmap_entries_in_range(uint32_t lo, uint32_t hi) {
 // func_map keys in a dead instance's runtime [base,base+size), covering every registration path.
 // Caller holds FuncMapWriteLock (reentrant). Returns count erased.
 static bool frag_unreg_enabled() {
-    static const bool on = []{ const char* e = std::getenv("PSR_FRAG_UNREG"); return !(e && e[0] == '0'); }();
-    return on;
+    // Constant-initialized slot: -1 unknown, 0 off, 1 on. A `static const bool
+    // x = []{...}()` here would need __cxa_guard_acquire, and this libc++abi
+    // aborts on a first acquire from a fresh pthread (see ps4_trace.hpp).
+    static int on = -1;
+    int v = __atomic_load_n(&on, __ATOMIC_RELAXED);
+    if (v < 0) {
+        const char* e = std::getenv("PSR_FRAG_UNREG");
+        v = !(e && e[0] == '0') ? 1 : 0;
+        __atomic_store_n(&on, v, __ATOMIC_RELAXED);
+    }
+    return v != 0;
+}
+// PSR_FUNC_MAP_PROBE, resolved once into constant-initialized storage. Both
+// sites below used `static const char* probe_s = std::getenv(...)`, i.e. a
+// function-local static with a dynamic initializer => guard variable.
+static const char* func_map_probe_env() {
+    static const char* cached = nullptr;  // constant-init (no guard)
+    static int done = 0;                  // constant-init (no guard)
+    if (__atomic_load_n(&done, __ATOMIC_ACQUIRE) == 0) {
+        cached = std::getenv("PSR_FUNC_MAP_PROBE");
+        __atomic_store_n(&done, 1, __ATOMIC_RELEASE);
+    }
+    return cached;
 }
 static uint32_t frag_range_erase(uint32_t base, uint32_t size) {
     if (size == 0) return 0;
@@ -280,7 +301,12 @@ static size_t section_addresses_count = 0;
 static inline void secaddr_set(size_t index, int32_t value, const char* op) {
     const int32_t old = (section_addresses != nullptr) ? section_addresses[index] : 0;
     const bool misaligned = (value & 3) != 0;
-    static const bool trace = std::getenv("PSR_SECADDR_TRACE") != nullptr;
+    static int trace_state = -1;  // constant-init (no guard), -1 = not read yet
+    int trace = __atomic_load_n(&trace_state, __ATOMIC_RELAXED);
+    if (trace < 0) {
+        trace = std::getenv("PSR_SECADDR_TRACE") != nullptr ? 1 : 0;
+        __atomic_store_n(&trace_state, trace, __ATOMIC_RELAXED);
+    }
     if (trace || misaligned) {
         fprintf(stderr, "[secaddr] %-10s idx=%zu old=0x%08X new=0x%08X%s\n",
             op, index, (uint32_t)old, (uint32_t)value,
@@ -288,7 +314,12 @@ static inline void secaddr_set(size_t index, int32_t value, const char* op) {
         fflush(stderr);
     }
     if (misaligned) {
-        static const bool catch_it = std::getenv("PSR_SECADDR_CATCH") != nullptr;
+        static int catch_state = -1;  // constant-init (no guard)
+        int catch_it = __atomic_load_n(&catch_state, __ATOMIC_RELAXED);
+        if (catch_it < 0) {
+            catch_it = std::getenv("PSR_SECADDR_CATCH") != nullptr ? 1 : 0;
+            __atomic_store_n(&catch_state, catch_it, __ATOMIC_RELAXED);
+        }
         if (catch_it) {
             fprintf(stderr, "[secaddr] FATAL: misaligned section base written "
                 "(idx=%zu = 0x%08X) by '%s' -- aborting to capture the corrupting "
@@ -320,7 +351,12 @@ static void secaddr_verify(const char* where) {
     // adds work in the exact fragment-churn path that races, so it can mask the
     // corruption (Heisenbug). Off by default — the per-write check in secaddr_set
     // is near-free and catches a misaligned value written by any of the 6 writers.
-    static const bool verify = std::getenv("PSR_SECADDR_VERIFY") != nullptr;
+    static int verify_state = -1;  // constant-init (no guard)
+    int verify = __atomic_load_n(&verify_state, __ATOMIC_RELAXED);
+    if (verify < 0) {
+        verify = std::getenv("PSR_SECADDR_VERIFY") != nullptr ? 1 : 0;
+        __atomic_store_n(&verify_state, verify, __ATOMIC_RELAXED);
+    }
     if (!verify) return;
     for (size_t i = 0; i < section_addresses_count; i++) {
         if ((section_addresses[i] & 3) != 0) {
@@ -328,7 +364,12 @@ static void secaddr_verify(const char* where) {
                 "(misaligned section base)\n",
                 where, i, (uint32_t)section_addresses[i]);
             fflush(stderr);
-            static const bool catch_it = std::getenv("PSR_SECADDR_CATCH") != nullptr;
+            static int catch_state = -1;  // constant-init (no guard)
+            int catch_it = __atomic_load_n(&catch_state, __ATOMIC_RELAXED);
+            if (catch_it < 0) {
+                catch_it = std::getenv("PSR_SECADDR_CATCH") != nullptr ? 1 : 0;
+                __atomic_store_n(&catch_state, catch_it, __ATOMIC_RELAXED);
+            }
             if (catch_it) std::abort();
             return;
         }
@@ -693,7 +734,7 @@ static bool try_install_trampoline(int32_t trampoline_runtime_addr, uint32_t lin
                 }
                 // Diagnostic — narrate every link-time alias install
                 // when the env var probe is targeting this address.
-                static const char* probe_s = std::getenv("PSR_FUNC_MAP_PROBE");
+                const char* probe_s = func_map_probe_env();
                 if (probe_s) {
                     uint32_t probe_a = (uint32_t)std::strtoul(probe_s, nullptr, 0);
                     if ((uint32_t)link_time_vram == probe_a) {
@@ -765,7 +806,7 @@ static void scan_fragment_section_trampolines(uint8_t* rdram, size_t section_ind
     FuncMapWriteLock _fml;
     const SectionTableEntry& section = sections_info.code_sections[section_index];
 
-    static const char* probe_s = std::getenv("PSR_FUNC_MAP_PROBE");
+    const char* probe_s = func_map_probe_env();
     uint32_t probe_a = probe_s ? (uint32_t)std::strtoul(probe_s, nullptr, 0) : 0;
     bool probe_this = (probe_a != 0) &&
         (probe_a >= (uint32_t)section.ram_addr) &&
@@ -1078,9 +1119,15 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
             }
         }
     }
-    static const bool psr_size_filter_on = []{ const char* e = std::getenv("PSR_FRAG_SIZEMATCH"); return !(e && e[0] == '0'); }();
+    static int size_filter = -1;  // constant-init (no guard)
+    int size_filter_on = __atomic_load_n(&size_filter, __ATOMIC_RELAXED);
+    if (size_filter_on < 0) {
+        const char* e = std::getenv("PSR_FRAG_SIZEMATCH");
+        size_filter_on = !(e && e[0] == '0') ? 1 : 0;
+        __atomic_store_n(&size_filter, size_filter_on, __ATOMIC_RELAXED);
+    }
     auto extent_ok = [&](size_t ci) -> bool {
-        if (!psr_size_filter_on) return true;
+        if (!size_filter_on) return true;
         if (frag_size_in_ram == 0) return true;
         return (uint32_t)sections_info.code_sections[ci].size <= frag_size_in_ram;
     };
@@ -1121,7 +1168,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
                 // have a func at the same offset.
                 if ((int32_t)old_section.ram_addr != fragment_ptr) {
                     int32_t link_alias = (int32_t)old_section.ram_addr + (int32_t)fe.offset;
-                    static const char* probe_s = std::getenv("PSR_FUNC_MAP_PROBE");
+                    const char* probe_s = func_map_probe_env();
                     if (probe_s) {
                         uint32_t probe_a = (uint32_t)std::strtoul(probe_s, nullptr, 0);
                         if ((uint32_t)link_alias == probe_a) {
@@ -1155,7 +1202,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
                 erase_fragment_slot_aliases(old_section, fragment_ptr, slot_off);
                 if ((int32_t)old_section.ram_addr != fragment_ptr) {
                     int32_t link_slot = (int32_t)old_section.ram_addr + (int32_t)slot_off;
-                    static const char* probe_s = std::getenv("PSR_FUNC_MAP_PROBE");
+                    const char* probe_s = func_map_probe_env();
                     if (probe_s) {
                         uint32_t probe_a = (uint32_t)std::strtoul(probe_s, nullptr, 0);
                         if ((uint32_t)link_slot == probe_a) {
@@ -1413,7 +1460,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
     // — bind it. Otherwise leave the fragment UNREGISTERED: func(0,0) then misses
     // func_map and the interpreter executes the actual relocated bytes (the
     // correct model's geo code), which is correct (if slower) and never crashes.
-    if (found_index == (size_t)-1 && !candidates.empty() && psr_size_filter_on && frag_size_in_ram != 0) {
+    if (found_index == (size_t)-1 && !candidates.empty() && size_filter_on && frag_size_in_ram != 0) {
         size_t sole = (size_t)-1; int n_fit = 0;
         for (size_t ci : candidates) {
             if ((uint32_t)sections_info.code_sections[ci].size <= frag_size_in_ram) {
@@ -1486,7 +1533,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
     // any selection path that slipped an oversized section through and bail — the
     // interpreter then runs the actual relocated bytes. (PSR_FRAG_SIZEMATCH=0 disables
     // the whole size discipline for emergency A/B.)
-    if (psr_size_filter_on && frag_size_in_ram != 0 &&
+    if (size_filter_on && frag_size_in_ram != 0 &&
         (uint32_t)sections_info.code_sections[found_index].size > frag_size_in_ram) {
         fprintf(stderr,
             "[reg-frag] id=0x%X REJECT oversized section[%zu] size=0x%X > sizeInRam=0x%X "
@@ -2568,12 +2615,15 @@ static std::unordered_map<uint32_t, std::vector<FragmentCandidate>> g_frag_cands
 // kill switch for debugging only. Validated default-on: self-test proves the
 // native path; PMS + Stadium 1 + Stadium 2 run with 0 divergences / 0 regress.
 static bool frag_jit_enabled() {
-    static const bool enabled = []{
+    static int enabled_state = -1;  // constant-init (no guard)
+    int enabled = __atomic_load_n(&enabled_state, __ATOMIC_RELAXED);
+    if (enabled < 0) {
         const char* v = std::getenv("PSR_FRAG_JIT");
-        return !(v && (v[0] == '0' || v[0] == 'n' || v[0] == 'N' ||
-                       v[0] == 'f' || v[0] == 'F'));
-    }();
-    return enabled;
+        enabled = !(v && (v[0] == '0' || v[0] == 'n' || v[0] == 'N' ||
+                          v[0] == 'f' || v[0] == 'F')) ? 1 : 0;
+        __atomic_store_n(&enabled_state, enabled, __ATOMIC_RELAXED);
+    }
+    return enabled != 0;
 }
 
 // fnv1a_64 over the live code bytes at [addr, addr+len), read in the recompiler's
@@ -2699,14 +2749,23 @@ static void classify_lookup_capture(uint32_t addr, LookupCapture& out) {
 // Cache root: "build" if that directory exists (the normal run layout), else
 // "." (exe-relative fallback). Computed once.
 static const std::string& cache_root() {
-    static const std::string root = []{
+    // Constant-initialized pointer + CAS: a `static const std::string` here is a
+    // dynamic initializer => guard variable (which aborts on a fresh pthread in
+    // this libc++abi). The string is process-lifetime by design.
+    static std::atomic<const std::string*> slot{nullptr};
+    const std::string* root = slot.load(std::memory_order_acquire);
+    if (root == nullptr) {
         std::error_code ec;
-        if (std::filesystem::is_directory("build", ec)) {
-            return std::string("build");
+        const std::string* made = new std::string(
+            std::filesystem::is_directory("build", ec) ? "build" : ".");
+        if (slot.compare_exchange_strong(root, made)) {
+            root = made;
         }
-        return std::string(".");
-    }();
-    return root;
+        else {
+            delete made;
+        }
+    }
+    return *root;
 }
 
 // Ensure <root>/<sub> exists and return its path. <sub> may contain '/'.
@@ -2801,19 +2860,24 @@ static std::unordered_map<uint32_t, InterpFallback> g_interp_fb;
 // PSR_INTERP_LOUD=1/0 forces either way in any build. The JSONL file + ring are
 // ALWAYS on regardless — only the console echo is gated.
 static bool interp_loud_enabled() {
-    static const bool loud = []{
+    static int loud_state = -1;  // constant-init (no guard)
+    int loud = __atomic_load_n(&loud_state, __ATOMIC_RELAXED);
+    if (loud < 0) {
         const char* e = std::getenv("PSR_INTERP_LOUD");
         if (e && e[0] != '\0') {
-            return !(e[0] == '0' || e[0] == 'n' || e[0] == 'N' ||
+            loud = !(e[0] == '0' || e[0] == 'n' || e[0] == 'N' ||
                      e[0] == 'f' || e[0] == 'F');
         }
+        else {
 #ifdef NDEBUG
-        return false;  // release: never spam the user's console
+            loud = 0;  // release: never spam the user's console
 #else
-        return true;   // dev: nudge the developer at first touch / chronic
+            loud = 1;   // dev: nudge the developer at first touch / chronic
 #endif
-    }();
-    return loud;
+        }
+        __atomic_store_n(&loud_state, loud, __ATOMIC_RELAXED);
+    }
+    return loud != 0;
 }
 
 static FILE* open_interp_log(const char* mode) {
@@ -3041,11 +3105,14 @@ static void write_runtime_captures_locked() {
 // Persistence sub-switch: on by default whenever the fragment tier is armed;
 // PSR_FRAG_CACHE=0 keeps the live tier but disables disk read/write (A/B).
 static bool frag_cache_enabled() {
-    static const bool enabled = []{
+    static int enabled_state = -1;  // constant-init (no guard)
+    int enabled = __atomic_load_n(&enabled_state, __ATOMIC_RELAXED);
+    if (enabled < 0) {
         const char* v = std::getenv("PSR_FRAG_CACHE");
-        return !(v && v[0] == '0');
-    }();
-    return enabled;
+        enabled = !(v && v[0] == '0') ? 1 : 0;
+        __atomic_store_n(&enabled_state, enabled, __ATOMIC_RELAXED);
+    }
+    return enabled != 0;
 }
 
 // Rewrite the whole manifest from the in-memory g_frag_cands. Cheap (a handful
@@ -3194,19 +3261,25 @@ static void load_fragment_manifest() {
 // diffs, and device-touchers are pinned — so a wrong/unvalidated shard can never
 // affect the game even running by default. PSR_FRAG_NATIVE=0 disables (debug).
 static bool frag_native_enabled() {
-    static const bool enabled = []{
+    static int enabled_state = -1;  // constant-init (no guard)
+    int enabled = __atomic_load_n(&enabled_state, __ATOMIC_RELAXED);
+    if (enabled < 0) {
         const char* v = std::getenv("PSR_FRAG_NATIVE");
-        return !(v && (v[0] == '0' || v[0] == 'n' || v[0] == 'N' ||
-                       v[0] == 'f' || v[0] == 'F'));
-    }();
-    return enabled;
+        enabled = !(v && (v[0] == '0' || v[0] == 'n' || v[0] == 'N' ||
+                          v[0] == 'f' || v[0] == 'F')) ? 1 : 0;
+        __atomic_store_n(&enabled_state, enabled, __ATOMIC_RELAXED);
+    }
+    return enabled != 0;
 }
 static uint32_t frag_diff_budget() {
-    static const uint32_t budget = []{
+    static uint32_t budget_state = 0;  // 0 = unresolved; constant-init (no guard)
+    uint32_t budget = __atomic_load_n(&budget_state, __ATOMIC_RELAXED);
+    if (budget == 0) {
         const char* v = std::getenv("PSR_FRAG_DIFF_BUDGET");
         uint32_t b = v ? (uint32_t)strtoul(v, nullptr, 10) : 0;
-        return b ? b : 8u;   // default: 8 consecutive clean passes before live-native
-    }();
+        budget = b ? b : 8u;   // default: 8 consecutive clean passes before live-native
+        __atomic_store_n(&budget_state, budget, __ATOMIC_RELAXED);
+    }
     return budget;
 }
 
@@ -3291,13 +3364,24 @@ struct ShadowDiffOutcome { bool interp_ok; bool device_touch; bool ran_native; b
 static ShadowDiffOutcome run_shadow_diff(uint8_t* rdram, recomp_context* ctx,
                                          uint32_t addr, recomp_func_t* fn) {
     constexpr size_t RAM = 0x800000;
-    static thread_local std::vector<uint8_t> ram0, ramI;
-    ram0.resize(RAM);
-    ramI.resize(RAM);
+    // Constant-initialized thread_local POINTERS, not `static thread_local
+    // std::vector`: a thread_local container has a per-thread dynamic
+    // initializer (guard variable), and this libc++abi aborts on a first
+    // acquire from a fresh pthread. Same two 8 MiB snapshots, allocated once per
+    // thread that actually runs a diff (the JIT worker), process-lifetime.
+    static thread_local uint8_t* t_ram0 = nullptr;
+    static thread_local uint8_t* t_ramI = nullptr;
     ShadowDiffOutcome o{};
+    if (t_ram0 == nullptr || t_ramI == nullptr) {
+        t_ram0 = (uint8_t*)std::malloc(RAM);
+        t_ramI = (uint8_t*)std::malloc(RAM);
+        if (t_ram0 == nullptr || t_ramI == nullptr) {
+            return o;  // no memory for a shadow diff: decline, never abort
+        }
+    }
 
     const recomp_context ctx0 = *ctx;
-    std::memcpy(ram0.data(), rdram, RAM);
+    std::memcpy(t_ram0, rdram, RAM);
 
     // PASS 1 — interpreter first (authoritative), device detector armed.
     t_shadow_touched_native = false;
@@ -3309,7 +3393,7 @@ static ShadowDiffOutcome run_shadow_diff(uint8_t* rdram, recomp_context* ctx,
         // Could not even interpret: undo our mutations and let the normal interp
         // tier re-run it and abort loudly with the proper diagnostics.
         *ctx = ctx0;
-        std::memcpy(rdram, ram0.data(), RAM);
+        std::memcpy(rdram, t_ram0, RAM);
         return o;
     }
     if (t_shadow_touched_native) {
@@ -3321,19 +3405,19 @@ static ShadowDiffOutcome run_shadow_diff(uint8_t* rdram, recomp_context* ctx,
 
     // Clean leaf: save the interp result, restore the start state, run native.
     const recomp_context ctxI = *ctx;
-    std::memcpy(ramI.data(), rdram, RAM);
+    std::memcpy(t_ramI, rdram, RAM);
     *ctx = ctx0;
-    std::memcpy(rdram, ram0.data(), RAM);
+    std::memcpy(rdram, t_ram0, RAM);
 
     // PASS 2 — native shard from the identical input.
     fn(rdram, ctx);
     o.ran_native = true;
     o.clean = shadow_regs_equal(ctx, &ctxI) &&
-              (std::memcmp(rdram, ramI.data(), RAM) == 0);
+              (std::memcmp(rdram, t_ramI, RAM) == 0);
 
     // COMMIT the interpreter result; the native pass is discarded entirely.
     *ctx = ctxI;
-    std::memcpy(rdram, ramI.data(), RAM);
+    std::memcpy(rdram, t_ramI, RAM);
     return o;
 }
 
@@ -3550,7 +3634,14 @@ extern "C" recomp_func_t* get_function(int32_t addr);
 // <exe_dir>/tcc then <exe_dir>/lib/tcc. Empty result => libtcc loads from the
 // default OS search path (PATH / exe dir). Resolved once.
 static const std::string& tcc_toolchain_dir() {
-    static const std::string dir = []() -> std::string {
+    // Constant-initialized pointer + CAS (see cache_root): a `static const
+    // std::string` here is a dynamic initializer => guard variable.
+    static std::atomic<const std::string*> slot{nullptr};
+    const std::string* dir = slot.load(std::memory_order_acquire);
+    if (dir != nullptr) {
+        return *dir;
+    }
+    std::string built = []() -> std::string {
         if (const char* env = std::getenv("PSR_TCC_DIR"); env && *env) {
             return env;
         }
@@ -3574,7 +3665,12 @@ static const std::string& tcc_toolchain_dir() {
         }
         return std::string();
     }();
-    return dir;
+    const std::string* made = new std::string(std::move(built));
+    if (slot.compare_exchange_strong(dir, made)) {
+        return *made;
+    }
+    delete made;
+    return *dir;
 }
 
 // Codegen one discovered function via the in-process libtcc backend into a
@@ -3879,14 +3975,17 @@ static recomp_func_t* jit_compile_function(uint32_t vram, uint8_t* rdram,
 // to the same graceful abort as before. JIT work runs on a 256 MiB-reserved
 // worker thread guarded by SEH + a 2 s watchdog. PSR_JIT_TIER=0 restores opt-out.
 static bool jit_tier_enabled() {
-    static const bool enabled = [](){
+    static int enabled_state = -1;  // constant-init (no guard)
+    int enabled = __atomic_load_n(&enabled_state, __ATOMIC_RELAXED);
+    if (enabled < 0) {
         const char* v = std::getenv("PSR_JIT_TIER");
         // Default ON; only an explicit 0/false/no disables it.
-        if (v == nullptr) return true;
-        return !(v[0] == '0' || v[0] == 'f' || v[0] == 'F' ||
-                 v[0] == 'n' || v[0] == 'N');
-    }();
-    return enabled;
+        enabled = (v == nullptr) ? 1
+                : (!(v[0] == '0' || v[0] == 'f' || v[0] == 'F' ||
+                     v[0] == 'n' || v[0] == 'N') ? 1 : 0);
+        __atomic_store_n(&enabled_state, enabled, __ATOMIC_RELAXED);
+    }
+    return enabled != 0;
 }
 
 static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
@@ -4220,10 +4319,16 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
     // missed address against the live ctx/rdram — the correctness floor. A
     // missed function is thus safe (slow), not fatal. Disable: PSR_INTERP_TIER=0.
     {
-        static const bool interp_enabled = []{
+        // Constant-init slot: this is IN the lookup-miss path, so a guard here
+        // would be acquired from a fresh guest pthread — exactly the pattern
+        // that aborts on this libc++abi.
+        static int interp_state = -1;
+        int interp_enabled = __atomic_load_n(&interp_state, __ATOMIC_RELAXED);
+        if (interp_enabled < 0) {
             const char* e = std::getenv("PSR_INTERP_TIER");
-            return !(e && (e[0] == '0' || e[0] == 'n' || e[0] == 'N'));
-        }();
+            interp_enabled = !(e && (e[0] == '0' || e[0] == 'n' || e[0] == 'N')) ? 1 : 0;
+            __atomic_store_n(&interp_state, interp_enabled, __ATOMIC_RELAXED);
+        }
         if (interp_enabled) {
             if (recomp_interpret_function(rdram, ctx, (uint32_t)g_self_heal_addr)) {
                 note_interp_fallback((uint32_t)g_self_heal_addr, INTERP_REASON_FLOOR);
@@ -4248,7 +4353,21 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
     // the bad pointer), so DON'T return here — fall through, dump, then skip the
     // abort at the end. Lets one run surface the complete miss set AND pin each
     // bad-pointer producer instead of crash-looping. Off by default.
+    // T2 (lote 6.M): on the console this path does NOT abort. A lookup miss
+    // there is not a corruption alarm — it is a static-recompile gap that the
+    // interp floor could not carry, and killing the process only hides how far
+    // the game would have gone. Booting into capture mode with the full miss set
+    // is worth more than one crash per miss. The trade-off is explicit: guest
+    // state past the miss is NOT trustworthy (a skipped instruction or a
+    // half-computed pointer is exactly what produced it), so this is a
+    // diagnostics/capture run, not correctness.
+    // Desktop keeps fail-closed: the abort below is unchanged there, and the
+    // real-corruption paths (synth-frag/secaddr FAIL-CLOSED) are untouched.
+#if defined(__ORBIS__)
+    const bool discovery_nonfatal = true;
+#else
     const bool discovery_nonfatal = recomp_interp_discovery_enabled() != 0;
+#endif
     if (discovery_nonfatal) {
         recomp_capture_interp_target(g_last_lookup_miss_addr);
     }
@@ -5630,11 +5749,14 @@ extern "C" recomp_func_t * get_function(int32_t addr) {
 // first sighting. Lock order mirrors get_function: func_map_mutex (shared)
 // then g_lookup_capture_mutex.
 extern "C" int recomp_interp_discovery_enabled(void) {
-    static const bool enabled = []{
+    static int enabled_state = -1;  // constant-init (no guard)
+    int enabled = __atomic_load_n(&enabled_state, __ATOMIC_RELAXED);
+    if (enabled < 0) {
         const char* e = std::getenv("PSR_INTERP_DISCOVERY");
-        return e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y');
-    }();
-    return enabled ? 1 : 0;
+        enabled = (e && (e[0] == '1' || e[0] == 'y' || e[0] == 'Y')) ? 1 : 0;
+        __atomic_store_n(&enabled_state, enabled, __ATOMIC_RELAXED);
+    }
+    return enabled;
 }
 
 extern "C" void recomp_capture_interp_target(uint32_t addr) {
@@ -5811,7 +5933,11 @@ extern "C" int recomp_debug_jit_evict_all_resident(void) {
 // run_shadow_diff to promotion -> a direct promoted native call — and checks
 // native == interpreter == the known arithmetic result. Returns a JSON string.
 extern "C" const char* recomp_debug_frag_native_selftest(void) {
-    static thread_local std::string out;
+    // Constant-initialized thread_local buffer instead of a thread_local
+    // std::string (per-thread dynamic init => guard). 512 bytes is the same size
+    // as the snprintf target; the string is copied out once.
+    static thread_local char out_buf[512];
+    std::string out;
     // Known leaf: addu $v0,$a0,$a1 ; jr $ra ; nop   (register-only, no calls).
     static const uint32_t LEAF[3] = { 0x00851021u, 0x03E00008u, 0x00000000u };
     constexpr uint32_t SCRATCH_VRAM = 0x80001000u;
@@ -5875,7 +6001,8 @@ extern "C" const char* recomp_debug_frag_native_selftest(void) {
     out.assign(buf);
     fprintf(stderr, "[frag-selftest] %s\n", out.c_str());
     fflush(stderr);
-    return out.c_str();
+    std::snprintf(out_buf, sizeof(out_buf), "%s", out.c_str());
+    return out_buf;
 }
 
 // Pick a CURRENTLY-loaded section with a reloc offset that is not a

@@ -120,8 +120,66 @@ static void baton_claim(const char* site) {
     __atomic_store_n(&g_baton_owner, me, __ATOMIC_RELEASE);
 }
 
-// wait() until the baton is actually taken.
+// ── Monitor pump (lote 6.M) ──────────────────────────────────────────────────
+// The delivery model is push-only on the producer side (host threads enqueue into
+// external_messages) and pull-only on the guest side (os*Mesg / the tick drain
+// it). When the last guest thread parks, the puller disappears and the message
+// that would wake it sits in the host queue forever. The scheduler monitor is
+// the one host thread that keeps running, so it becomes the pump here.
 //
+// It uses the SAME baton as the guest threads — claim by CAS from 0, never by
+// stealing — so it can never step on a live owner: if a guest holds the baton
+// the claim fails and the tick is skipped. The token is a fixed sentinel
+// (0xB0B0B0B0) because guest OSThread pointers live in 0x8xxxxxxx; the log can
+// therefore read "monitor" unambiguously.
+//
+// Residual window, documented: the guest releases the baton *before* signalling
+// the target and the target claims *after* it resumes, so owner==0 for a few
+// microseconds during a handoff. If the monitor claims inside that window the
+// resuming thread's claim reports a baton VIOLATION (the counter catches it) and
+// the monitor's release CAS fails safely instead of clearing a live owner.
+constexpr int32_t kMonitorBatonToken = (int32_t)0xB0B0B0B0;
+
+void resume_thread(RDRAM_ARG OSThread* t);  // defined below (releases the baton + signals)
+
+extern "C" uint32_t ultramodern_baton_owner_value(void) {
+    return (uint32_t)__atomic_load_n(&g_baton_owner, __ATOMIC_RELAXED);
+}
+
+// 0 = baton busy (nothing done), 1 = delivered and woke a thread, 2 = drained
+// but nothing was runnable.
+extern "C" int ultramodern_monitor_pump(RDRAM_ARG1) {
+    int32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&g_baton_owner, &expected, kMonitorBatonToken, false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    // Owning the baton: turn one queued host message into do_send(), which pops
+    // the parked receiver off mq->blocked_on_recv and queues it to run.
+    ultramodern::wait_for_external_message_timed(rdram, 0);
+
+    PTR(OSThread) next = NULLPTR;
+    while (!ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue)) {
+        next = ultramodern::thread_queue_pop(PASS_RDRAM ultramodern::running_queue);
+        OSThread* t = TO_PTR(OSThread, next);
+        if (t->context != nullptr) {
+            // resume_thread() releases the baton BEFORE signalling, which is the
+            // same order every guest handoff uses (the woken thread claims on
+            // resume; holding it here would log a false VIOLATION).
+            resume_thread(PASS_RDRAM t);
+            return 1;
+        }
+        // Destroyed while queued: drop it and look at the next one.
+        next = NULLPTR;
+    }
+    // Nothing runnable: release without touching anyone.
+    expected = kMonitorBatonToken;
+    (void)__atomic_compare_exchange_n(&g_baton_owner, &expected, 0, false,
+                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    return 2;
+}
+
+// wait() until the baton is actually taken.
 // QA-6L-01: the retry is BOUNDED. Retrying is safe (a failed wait restores the
 // semaphore count, so no token is consumed), but an unbounded retry turns a
 // broken semaphore into a silent HANG — no ring dump, no crash handler — which

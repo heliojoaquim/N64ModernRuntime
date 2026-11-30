@@ -98,12 +98,50 @@ uint32_t load_mem_word(uint8_t* rdram, uint64_t vaddr) {
         rdram + ((vaddr - kRecompMemBase) & kRecompMemMask));
 }
 
+#if defined(__ORBIS__)
+// Monitor pump (lote 6.M). Defined in threads.cpp, where the baton lives, so it
+// uses the SAME owner/CAS protocol the guest threads use.
+extern "C" int ultramodern_monitor_pump(RDRAM_ARG1);
+extern "C" uint32_t ultramodern_baton_owner_value(void);
+extern "C" uint64_t ultramodern_vi_wakes(void);
+
+// Trace rate limit for the pump: first 8, then every 64th.
+static int g_pump_ok_n = 0;
+static int g_pump_busy_n = 0;
+static bool pump_trace_due(int* n) {
+    const int v = __atomic_add_fetch(n, 1, __ATOMIC_RELAXED);
+    return v <= 8 || (v & 63) == 0;
+}
+#endif
+
 void monitor_func() {
     using namespace std::chrono;
     while (!g_monitor_exit.load(std::memory_order_relaxed)) {
         std::this_thread::sleep_for(milliseconds(kMonitorIntervalMs));
 
         if (!g_enabled.load(std::memory_order_relaxed)) continue;
+
+#if defined(__ORBIS__)
+        // Pump (lote 6.M): see ultramodern_monitor_pump(). Runs FIRST, before the
+        // "no game thread has resumed yet" early-outs, because the situation that
+        // needs it is precisely "every guest thread is parked, nothing will run".
+        // The pump itself refuses to act when a guest holds the baton.
+        if (g_rdram != nullptr && ultramodern::external_message_pending()) {
+            const int pumped = ultramodern_monitor_pump(g_rdram);
+            if (pumped == 0) {
+                if (pump_trace_due(&g_pump_busy_n)) {
+                    psr_trace_now("[vi] monitor pump skipped: baton busy owner=%08x",
+                                  (unsigned)ultramodern_baton_owner_value());
+                }
+            }
+            else if (pump_trace_due(&g_pump_ok_n)) {
+                psr_trace_now("[vi] monitor pump: drained ok, wakes=%llu woke=%d "
+                              "(baton claimed by monitor)",
+                              (unsigned long long)ultramodern_vi_wakes(),
+                              pumped == 1 ? 1 : 0);
+            }
+        }
+#endif
 
         uint64_t last = g_last_switch_ms.load(std::memory_order_relaxed);
         if (last == 0) continue; // No game thread has resumed yet.

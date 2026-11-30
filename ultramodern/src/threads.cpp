@@ -58,6 +58,20 @@ static int g_thr_exited = 0;                  // cumulative host threads that re
 static int g_thr_destroyed_before_start = 0;  // cumulative subset of exited: body never ran
 static int g_thr_stop_self = 0;               // cumulative osStopThread(self) parks
 static int g_no_runnable_count = 0;           // times the running queue was empty
+// ── Empty-queue wait (lote 6.M) ─────────────────────────────────────────────
+// When every guest thread is parked, run_next_thread used to throw synchronously
+// — before any monitor tick could pump — so the host-side delivery queue had no
+// window. Under __ORBIS__ it now WAITS here instead, holding the baton (this
+// thread is the pump while it waits). Announced once per run; the per-lap line is
+// rate limited (first 8, then every 64th).
+static int g_empty_wait_announced = 0;        // constant-init
+static int g_empty_wait_laps = 0;             // constant-init
+static bool empty_wait_trace_due() {
+    const int v = __atomic_add_fetch(&g_empty_wait_laps, 1, __ATOMIC_RELAXED);
+    return v <= 8 || (v & 63) == 0;
+}
+// Defined in mesgqueue.cpp.
+extern "C" uint32_t ultramodern_external_pending_count(void);
 // Defined in mesgqueue.cpp: threads parked inside a blocking osRecvMesg right now.
 extern "C" int psr_guest_blocked_on_recv(void);
 // ...and whether the CALLING thread is one of them (it is, at the throw site: it
@@ -93,8 +107,21 @@ static int32_t baton_self() {
     return (int32_t)ultramodern::this_thread();
 }
 
+// QA HIGH (lote 6.M): release by CAS, never a blind store. There are now THREE
+// releasers (guest handoff, monitor pump, the waiting thrower) and a store would
+// erase an owner that claimed in between.
+static void baton_release_owned_by(int32_t owner) {
+    if (owner == 0) {
+        return;
+    }
+    int32_t expected = owner;
+    (void)__atomic_compare_exchange_n(&g_baton_owner, &expected, 0, false,
+                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+}
+
+// Guest handoff: give up MY claim (the thread that is handing the CPU over).
 static void baton_release() {
-    __atomic_store_n(&g_baton_owner, 0, __ATOMIC_RELEASE);
+    baton_release_owned_by(baton_self());
 }
 
 static void baton_claim(const char* site) {
@@ -158,24 +185,30 @@ extern "C" int ultramodern_monitor_pump(RDRAM_ARG1) {
     // the parked receiver off mq->blocked_on_recv and queues it to run.
     ultramodern::wait_for_external_message_timed(rdram, 0);
 
-    PTR(OSThread) next = NULLPTR;
+    // QA MEDIUM: thread_queue_pop can return NULLPTR; TO_PTR(NULLPTR) would
+    // dereference rdram[0x80000000]. Check before converting.
+    OSThread* target = nullptr;
     while (!ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue)) {
-        next = ultramodern::thread_queue_pop(PASS_RDRAM ultramodern::running_queue);
+        PTR(OSThread) next = ultramodern::thread_queue_pop(PASS_RDRAM ultramodern::running_queue);
+        if (next == NULLPTR) {
+            break;
+        }
         OSThread* t = TO_PTR(OSThread, next);
         if (t->context != nullptr) {
-            // resume_thread() releases the baton BEFORE signalling, which is the
-            // same order every guest handoff uses (the woken thread claims on
-            // resume; holding it here would log a false VIOLATION).
-            resume_thread(PASS_RDRAM t);
-            return 1;
+            target = t;
+            break;
         }
         // Destroyed while queued: drop it and look at the next one.
-        next = NULLPTR;
     }
-    // Nothing runnable: release without touching anyone.
-    expected = kMonitorBatonToken;
-    (void)__atomic_compare_exchange_n(&g_baton_owner, &expected, 0, false,
-                                      __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    // Release BEFORE signalling — same order as every guest handoff (the woken
+    // thread claims on resume, and its claim must find the baton free). The
+    // monitor releases ITS OWN token, not whatever happens to be there.
+    baton_release_owned_by(kMonitorBatonToken);
+    if (target != nullptr) {
+        ultramodern::scheduler_trace_mark(PASS_RDRAM 122, NULLPTR, NULLPTR);
+        target->context->running.signal();
+        return 1;
+    }
     return 2;
 }
 
@@ -241,6 +274,43 @@ static void dump_ultra_trace_tail(int max_events) {
     }
 }
 #endif
+
+// One throw site for "no runnable threads", used by the desktop path (fail-closed)
+// and by the Orbis fallbacks (structural failure while waiting). Under __ORBIS__ it
+// stores the full census + ring tail first, because this is the only place that
+// knows the queue is empty.
+[[noreturn]] static void no_runnable_throw(RDRAM_ARG1);
+[[noreturn]] static void no_runnable_throw(RDRAM_ARG1) {
+#if defined(__ORBIS__)
+    {
+        OSThread* blocked = (ultramodern::this_thread() != NULLPTR)
+                                ? TO_PTR(OSThread, ultramodern::this_thread())
+                                : nullptr;
+        const int occurrence = __atomic_add_fetch(&g_no_runnable_count, 1, __ATOMIC_RELAXED);
+        // RAW counters only (QA-6L-03): no derived identity is evaluated here,
+        // because it has known exceptions (destroyed_before_start, stop_self,
+        // a thread started twice). See the census comment at the top.
+        psr_trace_now("[thr] THROW NoRunnable #%d blocked_thread=%d pri=%d state=%d "
+                      "queue=%08x queued=0 created=%d started=%d exited=%d "
+                      "destroyed_before_start=%d stop_self=%d "
+                      "parked_recv=%d self_parked=%d "
+                      "baton_owner=%08x baton_violations=%d handoff_false=%d",
+                      occurrence,
+                      blocked ? blocked->id : -1,
+                      blocked ? (int)blocked->priority : -1,
+                      blocked ? (int)blocked->state : -1,
+                      blocked ? (uint32_t)blocked->queue : 0u,
+                      g_thr_created, g_thr_started, g_thr_exited,
+                      g_thr_destroyed_before_start, g_thr_stop_self,
+                      psr_guest_blocked_on_recv(), psr_guest_self_parked_on_recv(),
+                      (unsigned)__atomic_load_n(&g_baton_owner, __ATOMIC_RELAXED),
+                      __atomic_load_n(&g_baton_violations, __ATOMIC_RELAXED),
+                      __atomic_load_n(&g_handoff_false, __ATOMIC_RELAXED));
+        dump_ultra_trace_tail(32);
+    }
+#endif
+    throw std::runtime_error("No runnable threads remain!\n");
+}
 
 thread_local bool is_main_thread = false;
 // True for threads that belong to the emulated game: the initial start thread and any created via osCreateThread.
@@ -418,36 +488,57 @@ void resume_thread(RDRAM_ARG OSThread* t) {
 
 void run_next_thread(RDRAM_ARG1) {
     ultramodern::scheduler_trace_mark(PASS_RDRAM 123, ultramodern::running_queue, NULLPTR);
+#if defined(__ORBIS__)
+    // ── Wait instead of dying when the queue is empty (lote 6.M, QA CRITICAL) ──
+    // run_next_thread is called SYNCHRONOUSLY by the last thread that parks, so
+    // the throw below used to fire before any 50 ms monitor tick could run: the
+    // pump never had a window, and the ~vi_retrace lines seen after the crash were
+    // the VI thread running during the death window.
+    //
+    // The caller still HOLDS THE BATON here, so this thread IS the pump while it
+    // waits (the monitor's pump sees the baton busy and skips, which is correct).
+    // It drains host posts, which is exactly what would queue a runnable thread.
     if (ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue)) {
         ultramodern::scheduler_trace_mark(PASS_RDRAM 124, ultramodern::running_queue, NULLPTR);
-#if defined(__ORBIS__)
-        {
-            OSThread* blocked = TO_PTR(OSThread, ultramodern::this_thread());
-            const int occurrence = __atomic_add_fetch(&g_no_runnable_count, 1, __ATOMIC_RELAXED);
-            // RAW counters only (QA-6L-03): no derived identity is evaluated here,
-            // because it has known exceptions (destroyed_before_start, stop_self,
-            // a thread started twice). See the census comment at the top.
-            psr_trace_now("[thr] THROW NoRunnable #%d blocked_thread=%d pri=%d state=%d "
-                          "queue=%08x queued=0 created=%d started=%d exited=%d "
-                          "destroyed_before_start=%d stop_self=%d "
-                          "parked_recv=%d self_parked=%d "
-                          "baton_owner=%08x baton_violations=%d handoff_false=%d",
-                          occurrence,
-                          blocked ? blocked->id : -1,
-                          blocked ? (int)blocked->priority : -1,
-                          blocked ? (int)blocked->state : -1,
-                          blocked ? (uint32_t)blocked->queue : 0u,
-                          g_thr_created, g_thr_started, g_thr_exited,
-                          g_thr_destroyed_before_start, g_thr_stop_self,
-                          psr_guest_blocked_on_recv(), psr_guest_self_parked_on_recv(),
-                          (unsigned)__atomic_load_n(&g_baton_owner, __ATOMIC_RELAXED),
-                          __atomic_load_n(&g_baton_violations, __ATOMIC_RELAXED),
-                          __atomic_load_n(&g_handoff_false, __ATOMIC_RELAXED));
-            dump_ultra_trace_tail(32);
+        OSThread* self = (ultramodern::this_thread() != NULLPTR)
+                             ? TO_PTR(OSThread, ultramodern::this_thread())
+                             : nullptr;
+        // Structural failure: without an identity there is nothing to wait on.
+        if (self == nullptr) {
+            no_runnable_throw(PASS_RDRAM1);
         }
-#endif
-        throw std::runtime_error("No runnable threads remain!\n");
+        if (__atomic_exchange_n(&g_empty_wait_announced, 1, __ATOMIC_RELAXED) == 0) {
+            psr_trace_now("[sched] all guests parked - waiting for host events "
+                          "(the thrower becomes the pump), thread=%d parked_recv=%d pending=%u",
+                          self->id, psr_guest_blocked_on_recv(),
+                          (unsigned)ultramodern_external_pending_count());
+        }
+        for (;;) {
+            const uint32_t pending_before = ultramodern_external_pending_count();
+            // Blocks up to 100 ms; returns as soon as one host message is
+            // delivered (do_send, which queues a parked receiver if it has one).
+            ultramodern::wait_for_external_message_timed(PASS_RDRAM1, 100);
+            const uint32_t pending_after = ultramodern_external_pending_count();
+            if (!ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue)) {
+                break;  // somebody is runnable: normal handoff below
+            }
+            // Destroyed while waiting: propagate the standard termination path.
+            if (self->context == nullptr) {
+                osDestroyThread(PASS_RDRAM NULLPTR);
+            }
+            if (empty_wait_trace_due()) {
+                psr_trace_now("[sched] empty-queue wait: drained=%d pending=%d "
+                              "(waiting for host events)",
+                              pending_after != pending_before ? 1 : 0, (unsigned)pending_after);
+            }
+        }
     }
+#else
+    if (ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue)) {
+        ultramodern::scheduler_trace_mark(PASS_RDRAM 124, ultramodern::running_queue, NULLPTR);
+        no_runnable_throw(PASS_RDRAM1);
+    }
+#endif
 
     PTR(OSThread) to_run_ = ultramodern::thread_queue_pop(PASS_RDRAM ultramodern::running_queue);
     OSThread* to_run = TO_PTR(OSThread, to_run_);

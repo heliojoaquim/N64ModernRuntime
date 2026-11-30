@@ -357,6 +357,24 @@ s32 ultramodern::post_rcp_event(RDRAM_ARG PTR(OSMesgQueue) mq, OSMesg msg, bool 
 // queue is being overrun (receiver thread starved).
 static std::atomic<uint64_t> g_external_requeues{0};
 
+// Deliver ONE dequeued host message with the same reliability policy the bulk
+// drain below uses: a RELIABLE message whose target queue is full goes back to
+// the tail (never dropped — it is what releases a blocked task), a COALESCIBLE
+// one (VI retrace / PRENMI) may be dropped. QA MEDIUM (lote 6.M): the
+// single-message pumps (wait_for_external_message[_timed], used by the monitor
+// pump and by the empty-queue waiter) used to ignore do_send's result and lose
+// reliable completions.
+static void deliver_or_requeue(RDRAM_ARG QueuedMessage& m) {
+    if (do_send(PASS_RDRAM m.mq, m.mesg, m.jam, false)) {
+        return;
+    }
+    if (!m.coalescible) {
+        external_messages.enqueue(m);
+        g_external_pending.fetch_add(1, std::memory_order_relaxed);
+        g_external_requeues.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
 void dequeue_external_messages(RDRAM_ARG1) {
     QueuedMessage to_send;
     while (external_messages.try_dequeue(to_send)) {
@@ -456,7 +474,7 @@ void ultramodern::wait_for_external_message(RDRAM_ARG1) {
     while (true) {
         if (external_messages.try_dequeue(to_send)) {
             g_external_pending.fetch_sub(1, std::memory_order_relaxed);
-            do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false);
+            deliver_or_requeue(PASS_RDRAM to_send);
             return;
         }
         if (ultramodern_cosim_advance_to_next_rcp_event(rdram) != 0) {
@@ -464,19 +482,19 @@ void ultramodern::wait_for_external_message(RDRAM_ARG1) {
         }
         if (external_messages.wait_dequeue_timed(to_send, std::chrono::milliseconds{1})) {
             g_external_pending.fetch_sub(1, std::memory_order_relaxed);
-            do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false);
+            deliver_or_requeue(PASS_RDRAM to_send);
             return;
         }
     }
 #else
     if (external_messages.try_dequeue(to_send)) {
         g_external_pending.fetch_sub(1, std::memory_order_relaxed);
-        do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false);
+        deliver_or_requeue(PASS_RDRAM to_send);
         return;
     }
     external_messages.wait_dequeue(to_send);
     g_external_pending.fetch_sub(1, std::memory_order_relaxed);
-    do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false);
+    deliver_or_requeue(PASS_RDRAM to_send);
 #endif
 }
 
@@ -489,7 +507,7 @@ void ultramodern::wait_for_external_message_timed(RDRAM_ARG1, u32 millis) {
 #endif
     if (external_messages.wait_dequeue_timed(to_send, std::chrono::milliseconds{millis})) {
         g_external_pending.fetch_sub(1, std::memory_order_relaxed);
-        do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false);
+        deliver_or_requeue(PASS_RDRAM to_send);
     }
 }
 

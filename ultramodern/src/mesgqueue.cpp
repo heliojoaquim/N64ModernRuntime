@@ -26,6 +26,7 @@
 
 #include "ultramodern/ultra64.h"
 #include "ultramodern/ultramodern.hpp"
+#include "ultramodern/ps4_trace.hpp"
 
 #if defined(__ORBIS__)
 // Guest threads parked inside a blocking osRecvMesg right now. Constant-init
@@ -66,6 +67,21 @@ struct BlockedRecvGuard {
     BlockedRecvGuard(const BlockedRecvGuard&) = delete;
     BlockedRecvGuard& operator=(const BlockedRecvGuard&) = delete;
 };
+
+// ── VI delivery trace (lote 6.M) ─────────────────────────────────────────────
+// The bridge host-thread -> guest-queue has four steps, and the point of tracing
+// all of them is to see which one stops: post_rcp_event() only ENQUEUES on the
+// host side (external_messages); dequeue_external_messages() does the actual
+// do_send(); do_send() pops a parked receiver off mq->blocked_on_recv and hands
+// it to the scheduler. Rate limited per site: first 8 events, then every 64th.
+static bool vi_trace_due(int* n) {
+    const int v = __atomic_add_fetch(n, 1, __ATOMIC_RELAXED);
+    return v <= 8 || (v & 63) == 0;
+}
+static int g_vi_post_n = 0;
+static int g_vi_drain_n = 0;
+static int g_vi_send_n = 0;
+static uint64_t g_vi_wakes = 0;   // receivers actually woken by do_send
 #endif
 
 // Unified post-mortem dump (src/main/post_mortem.cpp) — called from
@@ -279,6 +295,16 @@ struct QueuedMessage {
 static moodycamel::BlockingConcurrentQueue<QueuedMessage> external_messages {};
 static std::atomic<uint32_t> g_external_pending{0};
 
+#if defined(__ORBIS__)
+// Accessors for the VI-delivery trace (defined above; g_external_pending lives here).
+extern "C" uint64_t ultramodern_vi_wakes(void) {
+    return __atomic_load_n(&g_vi_wakes, __ATOMIC_RELAXED);
+}
+extern "C" uint32_t ultramodern_external_pending_count(void) {
+    return g_external_pending.load(std::memory_order_relaxed);
+}
+#endif
+
 bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block);
 
 static void enqueue_external_tagged(PTR(OSMesgQueue) mq, OSMesg msg, bool jam, bool coalescible) {
@@ -302,9 +328,26 @@ void enqueue_external_message(PTR(OSMesgQueue) mq, OSMesg msg, bool jam) {
 s32 ultramodern::post_rcp_event(RDRAM_ARG PTR(OSMesgQueue) mq, OSMesg msg, bool coalescible) {
     if (ultramodern::is_game_thread()) {
         do_send(PASS_RDRAM mq, msg, false, false);
+#if defined(__ORBIS__)
+        if (vi_trace_due(&g_vi_post_n)) {
+            psr_trace_now("[vi] post game-thread direct mq=%08x coalescible=%d",
+                          (unsigned)mq, coalescible ? 1 : 0);
+        }
+#endif
         return 0;
     }
     enqueue_external_tagged(mq, msg, /*jam=*/false, coalescible);
+#if defined(__ORBIS__)
+    // NOT a delivery: this only parks the message on the host-side queue. The
+    // return value is 0 by contract, so "rc=0" must never be read as "woke
+    // somebody" — the drain below is what turns it into a do_send.
+    if (vi_trace_due(&g_vi_post_n)) {
+        psr_trace_now("[vi] post->ext mq=%08x coalescible=%d pending=%u wakes=%llu",
+                      (unsigned)mq, coalescible ? 1 : 0,
+                      (unsigned)g_external_pending.load(std::memory_order_relaxed),
+                      (unsigned long long)__atomic_load_n(&g_vi_wakes, __ATOMIC_RELAXED));
+    }
+#endif
     return 0;
 }
 
@@ -360,6 +403,12 @@ void dequeue_external_messages(RDRAM_ARG1) {
                                  uint32_t(to_send.mq),
                                  uint32_t(uintptr_t(to_send.mesg)),
                                  vb, vb, false, true);
+#if defined(__ORBIS__)
+                if (vi_trace_due(&g_vi_drain_n)) {
+                    psr_trace_now("[vi] drain mq=%08x DROPPED (coalescible, queue full vb=%u)",
+                                  (unsigned)to_send.mq, (unsigned)vb);
+                }
+#endif
                 continue;
             }
             mesg_log::record(rdram, mesg_log::OP_EXT_DEQ_FULL,
@@ -377,6 +426,12 @@ void dequeue_external_messages(RDRAM_ARG1) {
                              uint32_t(to_send.mq),
                              uint32_t(uintptr_t(to_send.mesg)),
                              vb, va, false, true);
+#if defined(__ORBIS__)
+            if (vi_trace_due(&g_vi_drain_n)) {
+                psr_trace_now("[vi] drain mq=%08x ok=1 vb=%u va=%u", (unsigned)to_send.mq,
+                              (unsigned)vb, (unsigned)va);
+            }
+#endif
         }
     }
 }
@@ -590,7 +645,17 @@ bool do_send(RDRAM_ARG PTR(OSMesgQueue) mq_, OSMesg msg, bool jam, bool block) {
     // A successful send may unblock a receiver: wake the first one waiting on this queue.
     PTR(PTR(OSThread)) blocked_queue = GET_MEMBER(OSMesgQueue, mq_, blocked_on_recv);
     if (!ultramodern::thread_queue_empty(PASS_RDRAM blocked_queue)) {
-        ultramodern::schedule_running_thread(PASS_RDRAM ultramodern::thread_queue_pop(PASS_RDRAM blocked_queue));
+        PTR(OSThread) woken = ultramodern::thread_queue_pop(PASS_RDRAM blocked_queue);
+        ultramodern::schedule_running_thread(PASS_RDRAM woken);
+#if defined(__ORBIS__)
+        // The only place a parked receiver actually gets handed to the scheduler.
+        __atomic_add_fetch(&g_vi_wakes, 1, __ATOMIC_RELAXED);
+        if (vi_trace_due(&g_vi_send_n)) {
+            psr_trace_now("[vi] wake mq=%08x thread=%d wakes=%llu", (unsigned)mq_,
+                          (int)TO_PTR(OSThread, woken)->id,
+                          (unsigned long long)__atomic_load_n(&g_vi_wakes, __ATOMIC_RELAXED));
+        }
+#endif
     }
     
     return true;

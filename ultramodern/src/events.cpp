@@ -830,6 +830,16 @@ extern moodycamel::LightweightSemaphore graphics_shutdown_ready;
 
 void set_dummy_vi(bool odd);
 
+// ── VI delivery trace (lote 6.M) ─────────────────────────────────────────────
+// See mesgqueue.cpp: the VI tick is only step 1 of four; this counter rate-limits
+// the tick-side line the same way (first 8, then every 64th).
+static bool vi_trace_due(int* n) {
+    const int v = __atomic_add_fetch(n, 1, __ATOMIC_RELAXED);
+    return v <= 8 || (v & 63) == 0;
+}
+extern "C" uint64_t ultramodern_vi_wakes(void);
+extern "C" uint32_t ultramodern_external_pending_count(void);
+
 void vi_thread_func() {
     ultramodern::set_native_thread_name("VI Thread");
     // Run above every other thread: this thread's cadence is what keeps the game
@@ -917,6 +927,23 @@ void vi_thread_func() {
                     // drain and shows as OP_EXT_DEQ_DROP). See ultra_trace.hpp.
                     recomp_ultra_trace_record("~vi_retrace", 0,
                         (uint32_t)cur_state->mq, (uint32_t)cur_state->msg, (uint32_t)sent, 0);
+#if defined(__ORBIS__)
+                    // Lote 6.M: the VI tick is the one event that should wake the
+                    // guest's VI-waiting thread. Trace the hand-off at its origin.
+                    // NOTE: post_rcp_event() returns 0 by contract on the external
+                    // path (it only ENQUEUES), so rc is not a delivery status; the
+                    // real answers are `pending` (host-side queue depth) and
+                    // `wakes` (receivers do_send has woken so far, cumulative).
+                    static int vi_tick_trace_n = 0;
+                    if (vi_trace_due(&vi_tick_trace_n)) {
+                        psr_trace_now("[vi] tick new_total_vis=%llu -> post_rcp_event(mq=%08x) "
+                                      "rc=%d pending=%u wakes=%llu in_game=%d",
+                                      (unsigned long long)new_total_vis,
+                                      (unsigned)cur_state->mq, (int)sent,
+                                      (unsigned)ultramodern_external_pending_count(),
+                                      (unsigned long long)ultramodern_vi_wakes(), 1);
+                    }
+#endif
                 }
                 remaining_retraces = cur_state->retrace_count;
             }

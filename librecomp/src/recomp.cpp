@@ -1089,6 +1089,87 @@ bool recomp::flashram_allowed() {
         save_type == SaveType::AllowAll;
 }
 
+#if defined(__ORBIS__)
+namespace {
+// ── Orbis game-memory backing (Conker-PS4 model) ────────────────────────────
+// The old Orbis path backed the ENTIRE 1 GiB readable window with direct memory
+// up front. On this console the direct-memory pool is shared with the GPU
+// driver, so a 1 GiB reservation starved it: when RT64 asked VMA for a dedicated
+// allocation during a RenderTarget resize (cutscene -> gameplay), vmaCreateImage
+// failed, produced a NULL VkImage, and RADV dereferenced it (SEGV / CE-34878-0).
+//
+// Follow docs/reference/conker-ps4/ps4_platform.cpp: RESERVE the whole virtual
+// window (no physical backing) and COMMIT only the 2 MiB regions the runtime
+// actually touches at boot. Everything else stays reserved-but-unmapped, so a
+// stray guest access faults and the crash handler reports it (fail-closed)
+// instead of silently succeeding, while the freed direct memory is available to
+// RADV.
+//
+// Constant-initialized (.bss) tracking; no function-local static, no guard.
+constexpr size_t kOrbisRdrRegion = 2u << 20;      // 2 MiB, one large page
+constexpr size_t kOrbisRdrRegions = 512;          // 1 GiB / 2 MiB
+uint8_t g_rdram_region_backed[kOrbisRdrRegions] = {};
+size_t g_rdram_committed_total = 0;
+
+// Back [offset, offset+size) of the reserved window `base` with direct memory,
+// 2 MiB at a time. Idempotent per region. Returns 0 on success, -1 on failure
+// (logged through psr_trace_now, the only channel that delivers on-device).
+int ps4_rdram_commit(uint8_t* base, size_t offset, size_t size,
+                     int32_t memory_type, int32_t protection, int32_t map_flags) {
+    if (size == 0) {
+        return 0;
+    }
+    const size_t first = offset / kOrbisRdrRegion;
+    const size_t last = (offset + size + kOrbisRdrRegion - 1) / kOrbisRdrRegion;
+    for (size_t region = first; region < last; ++region) {
+        if (region >= kOrbisRdrRegions) {
+            psr_trace_now("[rdram] commit region %zu is past the tracked window",
+                          region);
+            return -1;
+        }
+        if (g_rdram_region_backed[region]) {
+            continue;
+        }
+        off_t phys = 0;
+        int32_t rc = sceKernelAllocateDirectMemory(
+            0, static_cast<off_t>(sceKernelGetDirectMemorySize()),
+            kOrbisRdrRegion, kOrbisRdrRegion, memory_type, &phys);
+        if (rc != 0) {
+            psr_trace_now("[rdram] OUT OF DIRECT MEMORY backing offset 0x%zX "
+                          "(committed so far=%zu MiB): 0x%08X",
+                          region * kOrbisRdrRegion,
+                          g_rdram_committed_total >> 20, (unsigned)rc);
+            return -1;
+        }
+        uint8_t* const want = base + region * kOrbisRdrRegion;
+        void* at = want;
+        rc = sceKernelMapDirectMemory(&at, kOrbisRdrRegion, protection, map_flags,
+                                      phys, kOrbisRdrRegion);
+        if (rc != 0 || at != want) {
+            // MAP_FIXED over the reservation failed (or landed elsewhere): free
+            // that page and retry in place, exactly as the Conker-PS4 reference
+            // does.
+            (void)sceKernelMunmap(want, kOrbisRdrRegion);
+            at = want;
+            rc = sceKernelMapDirectMemory(&at, kOrbisRdrRegion, protection,
+                                          map_flags, phys, kOrbisRdrRegion);
+        }
+        if (rc != 0 || at != want) {
+            psr_trace_now("[rdram] MapDirectMemory region %zu @%p failed: 0x%08X "
+                          "(at=%p)", region, static_cast<void*>(want),
+                          (unsigned)rc, at);
+            return -1;
+        }
+        // Direct memory comes back as it was left; the guest expects zeros.
+        std::memset(want, 0, kOrbisRdrRegion);
+        g_rdram_region_backed[region] = 1;
+        g_rdram_committed_total += kOrbisRdrRegion;
+    }
+    return 0;
+}
+}  // namespace
+#endif
+
 void recomp::start(
     const recomp::Version& version,
     ultramodern::renderer::WindowHandle window_handle,
@@ -1139,41 +1220,74 @@ void recomp::start(
     uint8_t* rdram;
     bool alloc_failed;
 #if defined(__ORBIS__)
-    // Orbis: anonymous PROT_NONE reservations are not available, so the 4 GiB
-    // window cannot be reserved. Back the accessible window (mem_size: cached
-    // RDRAM + kseg1's MMIO/cart mirror) with direct memory and map it RW;
-    // everything past it stays unmapped, so a stray access faults (stronger
-    // than PROT_NONE, which only traps when touched).
-    // Alignment/type/protection as in the proven videoout_smoke path.
+    // Orbis (T3 / RADV direct-memory fix): reserve the whole 1 GiB readable
+    // window, then commit only the regions the runtime touches at boot. See the
+    // ps4_rdram_commit() rationale above. The previous code backed all 1 GiB up
+    // front, starving RADV (NULL VkImage on the RenderTarget resize).
+    //
+    // The reachable window is mem_size (1 GiB): RECOMP_MEM_MASK in recomp.h caps
+    // every guest->host offset at 0x3FFFFFFF, so nothing outside it is ever
+    // addressed. Guest->offset layout inside the window:
+    //   0x00000000  kseg0/kuseg: RDRAM (8 MiB), OSIoMesg/PI handles (0x80800000),
+    //               patch data (0x80801000), O1-heap base (0x81000000, unused by
+    //               this port) — commit the first 32 MiB.
+    //   0x30000000  kseg1 cart mirror (guest 0xB0000000): mirror_rom_to_kseg1
+    //               copies the ROM bytes here as a DISTINCT region (the mask maps
+    //               0xB0000000 -> 0x30000000; it is not a hardware alias) —
+    //               commit 64 MiB (any ROM up to 64 MiB).
+    //   0x23E00000  kseg1 MMIO registers (guest 0xA3F00000-0xA4FFFFFF): the
+    //               zeroed pages give "no device present" semantics for raw
+    //               register polls — commit the 18 MiB span.
+    // Everything else stays reserved-but-unmapped (fail-closed).
     constexpr size_t kRdrAlignment = 0x200000;   // 2 MiB
     constexpr int32_t kRdrMemoryType = 3;
     constexpr int32_t kRdrProtection = 0x33;     // CPU+GPU read/write
+    constexpr int32_t kMapFixed = 0x10;          // SCE_KERNEL_MAP_FIXED
 
-    off_t rdram_phys = 0;
-    int32_t alloc_rc = sceKernelAllocateDirectMemory(
-        0, sceKernelGetDirectMemorySize(), mem_size, kRdrAlignment,
-        kRdrMemoryType, &rdram_phys);
-    if (alloc_rc != 0) {
-        printf("[rdram] sceKernelAllocateDirectMemory(%zu bytes) failed: 0x%08X\n",
-               static_cast<size_t>(mem_size), static_cast<uint32_t>(alloc_rc));
+    void* reserved = nullptr;
+    int32_t reserve_rc = -1;
+    for (const uintptr_t hint : { 0x2000000000ULL, 0x2400000000ULL,
+                                  0x3000000000ULL, 0x1800000000ULL,
+                                  0x800000000ULL }) {
+        void* at = reinterpret_cast<void*>(hint);
+        reserve_rc = sceKernelReserveVirtualRange(
+            &at, mem_size, 0, kRdrAlignment);
+        if (reserve_rc == 0) {
+            reserved = at;
+            break;
+        }
+    }
+    if (reserve_rc != 0) {
+        psr_trace_now("[rdram] sceKernelReserveVirtualRange(%zu MiB) failed "
+                      "at every hint: 0x%08X",
+                      static_cast<size_t>(mem_size) >> 20,
+                      static_cast<uint32_t>(reserve_rc));
+        rdram = nullptr;
         alloc_failed = true;
     }
     else {
-        void* mapped = nullptr;
-        int32_t map_rc = sceKernelMapDirectMemory(
-            &mapped, mem_size, kRdrProtection, 0, rdram_phys, kRdrAlignment);
-        if (map_rc != 0) {
-            printf("[rdram] sceKernelMapDirectMemory failed: 0x%08X\n",
-                   static_cast<uint32_t>(map_rc));
-            alloc_failed = true;
+        rdram = static_cast<uint8_t*>(reserved);
+        alloc_failed = false;
+        struct BootRegion { size_t offset; size_t size; const char* what; };
+        const BootRegion boot_regions[] = {
+            { 0x00000000, 0x02000000, "kseg0(rdram+ext+heap)" },  // 32 MiB
+            { 0x30000000, 0x04000000, "kseg1(rom mirror)" },       // 64 MiB
+            { 0x23E00000, 0x01200000, "kseg1(mmio regs)" },        // 18 MiB
+        };
+        for (const BootRegion& r : boot_regions) {
+            if (ps4_rdram_commit(rdram, r.offset, r.size, kRdrMemoryType,
+                                 kRdrProtection, kMapFixed) != 0) {
+                psr_trace_now("[rdram] boot commit of %s (offset 0x%zX, %zu MiB) "
+                              "failed", r.what, r.offset, r.size >> 20);
+                alloc_failed = true;
+                break;
+            }
         }
-        else {
-            rdram = static_cast<uint8_t*>(mapped);
-            alloc_failed = false;
-            printf("[rdram] direct memory: %zu MiB, phys 0x%llX, mapped at %p\n",
-                   static_cast<size_t>(mem_size) / (1024u * 1024u),
-                   static_cast<unsigned long long>(rdram_phys), mapped);
-        }
+        psr_trace_now("[rdram] reserved=%zu MiB committed_boot=%zu MiB "
+                      "(was 1024 MiB up front) base=%p",
+                      static_cast<size_t>(mem_size) >> 20,
+                      g_rdram_committed_total >> 20,
+                      static_cast<void*>(rdram));
     }
 #elif defined(_WIN32)
     rdram = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, allocation_size, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS));

@@ -53,6 +53,7 @@
 #include "ultramodern/ultramodern.hpp"
 #include "ultramodern/ps4_trace.hpp"    // psr_trace_now: no-op off-target
 #include "ultramodern/ultra_trace.hpp"  // ring tail on the lookup-miss abort
+#include "ultramodern/scheduler_tick.hpp"  // per-thread loop checkpoint (guest PC)
 
 #include "recomp.h"
 #include "recompiler/context.h"
@@ -3995,6 +3996,35 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
     const uint32_t entry_ra        = (uint32_t)ctx->r31;
     const uint32_t entry_miss      = (uint32_t)g_last_lookup_miss_addr;
     const uint32_t entry_self_heal = (uint32_t)g_self_heal_addr;
+#if defined(__ORBIS__)
+    // (1) The GUEST's $ra, straight out of the recomp_context (r31 is one of the
+    // contiguous GPR fields — the same layout mips_interp.cpp walks with
+    // `gpr* R = &ctx->r0`). A tail call (`jr $t9` with $t9 = 0) never writes $ra,
+    // so this being 0 is itself a finding: it says the null call was a tail call,
+    // not a `jalr`.
+    //
+    // (2) The guest PC: the recompiled code does not carry a pc register, but the
+    // scheduler tick records the last branch target per thread — that is the
+    // closest thing to "where the guest was" and is readable here.
+    //
+    // (3) Host caller address (what tools/resolve_crash.sh resolves against the
+    // ELF): the immediate return address into the recompiled function that called
+    // us through the bad pointer. The trampoline is only ever reached through a
+    // function pointer, so this frame is never inlined away.
+    uint32_t guest_pc = 0;
+    uint32_t guest_pc_count = 0;
+    if (ultramodern::this_thread() != NULLPTR) {
+        OSThread* self = TO_PTR(OSThread, ultramodern::this_thread());
+        ultramodern_loop_checkpoint_event cp{};
+        if (ultramodern_loop_checkpoint_get((uint32_t)self->id, &cp)) {
+            guest_pc = cp.pc;
+            guest_pc_count = (uint32_t)cp.count;
+        }
+    }
+    psr_trace_now("[lookup] guest ra=0x%08X pc=0x%08X (pc_count=%u) host_caller=%p miss=0x%08X",
+                  entry_ra, guest_pc, guest_pc_count,
+                  __builtin_return_address(0), entry_miss);
+#endif
 
     // ── Interior-return self-heal (tier 2 before the loud abort) ─────────
     // The dominant miss class is a return address interior to a resident

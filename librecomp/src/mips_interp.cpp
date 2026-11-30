@@ -261,8 +261,9 @@ bool exec_noncontrol(uint8_t* rdram, recomp_context* ctx, gpr* R, fpr* F,
     std::fflush(stderr);
     // stderr is dead on the console: mirror the failure into the trace file so
     // the lookup-miss abort reports WHY the interp floor gave up.
-    psr_trace_now("[interp] failed: UNIMPLEMENTED op=0x%02X funct=0x%02X PC=0x%08X insn=0x%08X",
-                  op, fn, pc, insn);
+    psr_trace_now("[interp] failed: UNIMPLEMENTED op=0x%02X funct=0x%02X PC=0x%08X insn=0x%08X "
+                  "guest ra=0x%08X",
+                  op, fn, pc, insn, (uint32_t)ctx->r31);
     return false;
 }
 
@@ -271,8 +272,9 @@ bool exec_noncontrol(uint8_t* rdram, recomp_context* ctx, gpr* R, fpr* F,
 bool interpret(uint8_t* rdram, recomp_context* ctx, uint32_t start_pc, int depth) {
     if (depth > kMaxInterpDepth) {
         std::fprintf(stderr, "[interp] recursion depth exceeded at 0x%08X\n", start_pc);
-        psr_trace_now("[interp] failed: recursion depth exceeded at 0x%08X (depth=%d)",
-                      start_pc, depth);
+        psr_trace_now("[interp] failed: recursion depth exceeded at 0x%08X (depth=%d) "
+                      "guest ra=0x%08X",
+                      start_pc, depth, (uint32_t)ctx->r31);
         return false;
     }
     gpr* R = &ctx->r0;
@@ -358,7 +360,8 @@ bool interpret(uint8_t* rdram, recomp_context* ctx, uint32_t start_pc, int depth
                 case 0x11: take = s64(R[rs]) >= 0; link = true; break;    // bgezal
                 default:
                     std::fprintf(stderr, "[interp] UNIMPL regimm sub 0x%02X at 0x%08X\n", sub, pc);
-                    psr_trace_now("[interp] failed: UNIMPL regimm sub=0x%02X PC=0x%08X", sub, pc);
+                    psr_trace_now("[interp] failed: UNIMPL regimm sub=0x%02X PC=0x%08X "
+                                  "guest ra=0x%08X", sub, pc, (uint32_t)ctx->r31);
                     return false;
                 }
                 break;

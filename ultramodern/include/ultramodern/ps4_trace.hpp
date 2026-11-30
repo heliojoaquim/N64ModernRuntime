@@ -8,6 +8,10 @@
 // measured on hardware (gate_log.txt via open+write fills; /data/psr_stderr.log
 // via freopen AND dup2 stays 0 bytes).
 //
+// Each line is its own open+write+close so that (a) no descriptor state nor
+// static guard is needed and (b) the directory entry is published on every
+// write (a descriptor left open serves as 0 bytes over FTP).
+//
 // Cap: boot runs a few hundred scheduler events before the crash; after the
 // cap only explicit psr_trace_now() lines (throw paths) get through, so a live
 // game cannot flood /data.
@@ -27,12 +31,26 @@ static inline std::atomic<int>& budget() {
     return b;
 }
 
+// No state at all between lines: each line is one open+write+close.
+//
+// 1) A function-local `static int f = open(...)` needs a guard variable
+//    (__cxa_guard_acquire). On this libc++abi the guard aborts via
+//    abort_message when it is first acquired from a freshly created
+//    pthread. Measured path (boot test #6): init_events -> std::thread
+//    ctor -> pthread_create -> threadTrampoline -> psr_trace_now ->
+//    emit -> __cxa_guard_acquire -> InitByteGlobalMutex ->
+//    __libcpp_mutex_lock -> syscall -> abort_message -> abort.
+// 2) A descriptor that stays open (never closed/fsynced) leaves the
+//    directory entry at a stale size: the FTP server then serves the
+//    file as 0 bytes even though the data reached the disk. Closing per
+//    line publishes the final size on every write.
 static inline void emit(const char* buf, size_t n) {
-    static int f = ::open("/data/psr_boot_trace.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    const int f = ::open("/data/psr_boot_trace.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
     if (f < 0) {
         return;
     }
     (void)::write(f, buf, n);
+    (void)::close(f);
 }
 
 }  // namespace ps4trace
@@ -60,9 +78,11 @@ static inline void psr_trace(const char* fmt, ...) {
 }
 
 // Uncapped variant for failure paths that must always be recorded.
+// 512 bytes so failure text (e.g. init_saving's exception message) keeps the
+// room the old per-call-site [boot] buffers had.
 static inline void psr_trace_now(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 static inline void psr_trace_now(const char* fmt, ...) {
-    char buf[240];
+    char buf[512];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(buf, sizeof(buf) - 2, fmt, ap);

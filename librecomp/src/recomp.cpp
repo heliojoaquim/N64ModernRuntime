@@ -33,8 +33,9 @@
 
 #include "recomp.h"
 #if defined(__ORBIS__)
-#include <unistd.h>            // write(2): unico primitivo de log que entrega on-device
+#include <unistd.h>
 #include <orbis/libkernel.h>   // sceKernelAllocateDirectMemory / MapDirectMemory
+#include "ultramodern/ps4_trace.hpp"  // unico canal de log que entrega on-device
 #endif
 #include "librecomp/overlays.hpp"
 #include "librecomp/game.hpp"
@@ -911,25 +912,14 @@ bool wait_for_game_started(uint8_t* rdram, recomp_context* context) {
                 }
 #if defined(__ORBIS__)
                 // Boot trace: the console run dies with a bare SIGABRT and no
-                // message, so mark each remaining step. The last marker printed
-                // names the step that killed the process.
-                //
-                // On Orbis stdio never delivers: fprintf/fputs to fd 1/2 leave
-                // /data/psr_{stdout,stderr}.log at 0 bytes even with _IONBF
-                // (measured on hardware), while raw write(2) does land. So the
-                // markers are formatted into a local buffer and pushed through
-                // write() directly - no fflush, which has nothing to flush.
-                {
-                    char boot_msg[192];
-                    const int boot_len = std::snprintf(boot_msg, sizeof(boot_msg),
-                                                       "[boot] after on_init (mod_game_id='%s')\n",
-                                                       game_entry.mod_game_id.c_str());
-                    if (boot_len > 0) {
-                        const size_t boot_n = size_t(boot_len) < sizeof(boot_msg)
-                                                  ? size_t(boot_len) : sizeof(boot_msg) - 1;
-                        (void)::write(2, boot_msg, boot_n);
-                    }
-                }
+                // message, so mark each remaining step. The last marker in
+                // /data/psr_boot_trace.log names the step that killed the
+                // process. Everything goes through psr_trace_now(), which
+                // writes a single line per open+write+close: fds 1/2 never
+                // deliver on Orbis and a descriptor left open serves as 0
+                // bytes over FTP.
+                psr_trace_now("[boot] after on_init (mod_game_id='%s')",
+                              game_entry.mod_game_id.c_str());
 #endif
 
                 uint32_t mod_ram_used = 0;
@@ -956,17 +946,7 @@ bool wait_for_game_started(uint8_t* rdram, recomp_context* context) {
                     }
                 }
 #if defined(__ORBIS__)
-                {
-                    char boot_msg[128];
-                    const int boot_len = std::snprintf(boot_msg, sizeof(boot_msg),
-                                                       "[boot] mods loaded (mod_ram_used=%u)\n",
-                                                       (unsigned)mod_ram_used);
-                    if (boot_len > 0) {
-                        const size_t boot_n = size_t(boot_len) < sizeof(boot_msg)
-                                                  ? size_t(boot_len) : sizeof(boot_msg) - 1;
-                        (void)::write(2, boot_msg, boot_n);
-                    }
-                }
+                psr_trace_now("[boot] mods loaded (mod_ram_used=%u)", (unsigned)mod_ram_used);
 #endif
 
                 recomp::init_heap(rdram, recomp::mod_rdram_start + mod_ram_used);
@@ -984,32 +964,15 @@ bool wait_for_game_started(uint8_t* rdram, recomp_context* context) {
                     ultramodern::init_saving(rdram);
                 }
                 catch (const std::exception& save_ex) {
-                    char boot_msg[512];
-                    const int boot_len = std::snprintf(boot_msg, sizeof(boot_msg),
-                                                       "[boot] init_saving failed: %s (saves disabled)\n",
-                                                       save_ex.what());
-                    if (boot_len > 0) {
-                        const size_t boot_n = size_t(boot_len) < sizeof(boot_msg)
-                                                  ? size_t(boot_len) : sizeof(boot_msg) - 1;
-                        (void)::write(2, boot_msg, boot_n);
-                    }
+                    psr_trace_now("[boot] init_saving failed: %s (saves disabled)", save_ex.what());
                 }
 #else
                 ultramodern::init_saving(rdram);
 #endif
 
 #if defined(__ORBIS__)
-                {
-                    char boot_msg[128];
-                    const int boot_len = std::snprintf(boot_msg, sizeof(boot_msg),
-                                                       "[boot] mods+heap+saving done (mod_ram_used=%u) -> entrypoint\n",
-                                                       (unsigned)mod_ram_used);
-                    if (boot_len > 0) {
-                        const size_t boot_n = size_t(boot_len) < sizeof(boot_msg)
-                                                  ? size_t(boot_len) : sizeof(boot_msg) - 1;
-                        (void)::write(2, boot_msg, boot_n);
-                    }
-                }
+                psr_trace_now("[boot] mods+heap+saving done (mod_ram_used=%u) -> entrypoint",
+                              (unsigned)mod_ram_used);
 #endif
                 try {
                     game_entry.entrypoint(rdram, context);
@@ -1018,10 +981,7 @@ bool wait_for_game_started(uint8_t* rdram, recomp_context* context) {
 
                 }
 #if defined(__ORBIS__)
-                {
-                    const char boot_msg[] = "[boot] entrypoint returned\n";
-                    (void)::write(2, boot_msg, sizeof(boot_msg) - 1);
-                }
+                psr_trace_now("[boot] entrypoint returned");
 #endif
             }
             return true;

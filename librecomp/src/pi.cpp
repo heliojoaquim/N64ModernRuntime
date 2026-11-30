@@ -261,6 +261,21 @@ namespace {
     }
 }
 
+// __osPiGetAccess / __osPiRelAccess: the PI access semaphore is vestigial in this
+// runtime — PI DMA is HLE'd and guest threads are cooperatively scheduled (one
+// executes at a time, guarded by the baton), so there is nothing to serialize.
+// No-op is the correct semantic, and REL access has no state to restore.
+//
+// ⚠ DEPENDENCY (lote 6.M, ps4 only): these wrappers are only reached when the
+// generated code calls the symbol DIRECTLY. Several call sites do not — they emit
+// `LOOKUP_FUNC(0x80056840)` / `(0x80056884)`, a dynamic dispatch by vaddr (the
+// raw bodies of osEPiReadIo / osEPiWriteIo / osCartRomInit in
+// generated/funcs_176.c, funcs_136.c, funcs_102.c). For those, the lookup used to
+// miss and the interpreter ran the raw libultra semaphore code (and the JIT tier
+// tried to compile it, which emitted a call to address 0). To close that, the PS4
+// build registers THESE SAME handlers into func_map at 0x80056840/0x80056884 —
+// see librecomp/src/recomp.cpp, init(). Changing one without the other breaks the
+// pairing: the no-op body here is what the registration points at.
 extern "C" void __osPiGetAccess_recomp(uint8_t* rdram, recomp_context* ctx) {
     LIBRECOMP_ULTRA_TRACE(ctx);
 }
@@ -620,7 +635,16 @@ void do_dma(RDRAM_ARG PTR(OSMesgQueue) mq, gpr rdram_address, uint32_t physical_
             uint32_t rom_offset = physical_addr - recomp::rom_base;
             // Per-DMA trace is opt-in via N64MR_PI_DEBUG; without it
             // this fires for every overlay load and floods stderr.
-            static const bool s_pi_debug = getenv("N64MR_PI_DEBUG") != nullptr;
+            // Constant-init slot, not `static const bool = getenv(...)`: a
+            // function-local static with a dynamic initializer needs a guard,
+            // and this libc++abi's guard aborts on a first acquire from a fresh
+            // pthread — and do_dma() runs on the game threads.
+            static int s_pi_debug_state = -1;
+            int s_pi_debug = __atomic_load_n(&s_pi_debug_state, __ATOMIC_RELAXED);
+            if (s_pi_debug < 0) {
+                s_pi_debug = getenv("N64MR_PI_DEBUG") != nullptr ? 1 : 0;
+                __atomic_store_n(&s_pi_debug_state, s_pi_debug, __ATOMIC_RELAXED);
+            }
             if (s_pi_debug) {
                 fprintf(stderr, "[pi] load_overlays(rom=0x%08X, ram=0x%08X, size=0x%X)\n",
                     rom_offset, (uint32_t)(int32_t)rdram_address, size);

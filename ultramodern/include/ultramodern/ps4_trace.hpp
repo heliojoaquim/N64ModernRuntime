@@ -15,6 +15,14 @@
 // Cap: boot runs a few hundred scheduler events before the crash; after the
 // cap only explicit psr_trace_now() lines (throw paths) get through, so a live
 // game cannot flood /data.
+//
+// ⚠ psr_trace_now is no longer throw-only: the lote-6.M diagnostics use it
+// continuously — the 1 Hz "[sched] pc:" line (per-thread guest PC sample, see
+// scheduler_tick.cpp) and the [vi]/[baton]/[sched] failure lines, which are
+// rate-limited but uncapped by the budget. At ~200 B/line and 1 Hz that is
+// ~0.7 MB/h on /data for a game left running, which is deliberate: those lines
+// must survive the budget being drained by the high-frequency "[thr] next="
+// traffic. psr_trace (budgeted) still carries the per-context-switch lines.
 
 #if defined(__ORBIS__)
 

@@ -145,7 +145,12 @@ void monitor_func() {
         // F-02: the checkpoint carries its own timestamp; the age is printed with
         // the PC so a stale sample (a parked thread's last back-edge) is obvious.
         if ((++g_pc_sample_tick % kPcSampleEveryTicks) == 0) {
-            char pc_line[256];
+            // 512, not 256: at ~26 chars per entry (id + PC + age + separators)
+            // the 6 ids this game actually has (1,2,3,4,5,20 => ~167 chars) fit
+            // with 3x headroom. The absolute bound, if all 20 ids ever report a
+            // checkpoint with a 7-digit age, is ~531 chars -> the loop's
+            // `n < sizeof(pc_line)` guard truncates cleanly and never overflows.
+            char pc_line[512];
             int n = std::snprintf(pc_line, sizeof(pc_line), "[sched] pc:");
             bool changed = false;
             const uint64_t now = now_ms();

@@ -129,12 +129,19 @@ static void baton_claim(const char* site) {
 // the line below runs first and then abort() fires our SIGABRT handler, which
 // dumps the ring tail and the stack, so the trace names the site that stalled.
 //
-// ⚠ NOT covered, and deliberately not fixed here (vendored file, see commit):
-// details::Semaphore::signal() spins as `while (sem_post(&m_sema) == -1);`
-// (lightweightsemaphore.h:245 and :252) with no log and no bound, and
-// waitWithPartialSpinning has two silent inner loops (:302-309, :333-340). A
-// sem_post that fails forever hangs before any handoff_wait is reached. Every
-// failure that does reach a wait() is bounded and diagnosed below.
+// ⚠ ON ORBIS THIS WHOLE FAILURE BRANCH COMPILES AWAY, by design of the patch
+// below: the __ORBIS__ Semaphore::wait() is a mutex+condvar wait that cannot
+// return false, so the compiler proves the retry loop unreachable and drops it
+// (verified: the "[thrw] handoff ABORT" string is absent from the Orbis binary,
+// present on desktop builds). That is correct — the failure it guarded against
+// was sem_t returning EINVAL, and sem_t is no longer used. The remaining failure
+// mode on this platform is a HANG inside the mutex/condvar (lost wakeup or
+// deadlock), which no retry limit can observe; it would need a watchdog thread.
+//
+// ⚠ Also NOT covered (non-Orbis only): details::Semaphore::signal() spins as
+// `while (sem_post(&m_sema) == -1);` (lightweightsemaphore.h) with no log and no
+// bound on the sem_t platforms. The Orbis shim's signal() is mutex-based and
+// does not spin at all.
 constexpr int kHandoffMaxAttempts = 5000;
 static void handoff_wait(moodycamel::LightweightSemaphore& sem, const char* site) {
     for (int attempt = 0; ; ++attempt) {

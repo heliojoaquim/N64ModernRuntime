@@ -24,6 +24,13 @@ extern "C" {
 }
 #elif defined(__MACH__)
 #include <mach/mach.h>
+#elif defined(__ORBIS__)
+// PS4: the POSIX sem_t of this bundle (musl declaration over a FreeBSD kernel
+// object) is unusable — measured in boot test #8: sem_init returns 0 but every
+// later operation returns EINVAL. The Semaphore branch below is built from
+// pthreads instead, which the runtime has always used successfully here.
+#include <pthread.h>
+#include <time.h>
 #elif defined(__unix__)
 #include <semaphore.h>
 
@@ -162,6 +169,123 @@ public:
 		while (count-- > 0)
 		{
 			while (semaphore_signal(m_sema) != KERN_SUCCESS);
+		}
+	}
+};
+#elif defined(__ORBIS__)
+//---------------------------------------------------------
+// Semaphore (Orbis / PS4) — counted pthread mutex + condition variable
+//---------------------------------------------------------
+// LOCAL PATCH (not upstream moodycamel): see
+// docs/ps4_sdk_local_patches.md and commit "ps4: semaphore from pthreads".
+//
+// The `__unix__` branch below is built on sem_t, and sem_t is BROKEN on this
+// platform: the musl headers of the OpenOrbis bundle declare a sem_t SMALLER
+// than the FreeBSD object the kernel implements (the same class of bug as
+// pthread_once_t, where 4 bytes were declared over a 16-byte kernel struct).
+// MEASURED on hardware, boot test #8:
+//
+//     [sem] self-test: init=0 post=-1 trywait=-1(errno=22) trywait_empty=-1
+//                      (errno=22) destroy=-1 => FAIL
+//
+// init returns 0 and then EVERY operation fails with EINVAL, so the failure is
+// not detectable from init's return code — which is why LightweightSemaphore
+// silently degraded into a spin and the boot stalled.
+//
+// pthread_mutex_t / pthread_cond_t do work here (the runtime has used
+// std::mutex / std::condition_variable from the start), so this branch is the
+// classic counted semaphore over them: no sem_t, no assert on an rc nobody
+// reads, and wait() can only return true once a token was actually taken.
+//
+// There is no generic fallback in this version of the header (the final branch
+// is #error Unsupported platform!), which is why the shim lives here instead of
+// reusing one.
+class Semaphore
+{
+private:
+	pthread_mutex_t m_mutex;
+	pthread_cond_t  m_cond;
+	int             m_count;
+
+	// `= delete` spelled out: MOODYCAMEL_DELETE_FUNCTION is defined in
+	// concurrentqueue.h, which is not guaranteed to be included before this
+	// header (ultramodern.hpp includes it directly).
+	Semaphore(const Semaphore& other) = delete;
+	Semaphore& operator=(const Semaphore& other) = delete;
+
+public:
+	explicit Semaphore(int initialCount = 0) : m_count(initialCount)
+	{
+		pthread_mutex_init(&m_mutex, nullptr);
+		pthread_cond_init(&m_cond, nullptr);
+	}
+
+	~Semaphore()
+	{
+		pthread_cond_destroy(&m_cond);
+		pthread_mutex_destroy(&m_mutex);
+	}
+
+	bool wait()
+	{
+		pthread_mutex_lock(&m_mutex);
+		while (m_count <= 0) {
+			pthread_cond_wait(&m_cond, &m_mutex);
+		}
+		--m_count;
+		pthread_mutex_unlock(&m_mutex);
+		return true;
+	}
+
+	bool try_wait()
+	{
+		bool acquired = false;
+		pthread_mutex_lock(&m_mutex);
+		if (m_count > 0) {
+			--m_count;
+			acquired = true;
+		}
+		pthread_mutex_unlock(&m_mutex);
+		return acquired;
+	}
+
+	bool timed_wait(std::uint64_t usecs)
+	{
+		struct timespec ts;
+		clock_gettime(CLOCK_REALTIME, &ts);
+		ts.tv_sec  += (time_t)(usecs / 1000000);
+		ts.tv_nsec += (long)(usecs % 1000000) * 1000;
+		if (ts.tv_nsec >= 1000000000) {
+			ts.tv_nsec -= 1000000000;
+			++ts.tv_sec;
+		}
+
+		bool acquired = false;
+		pthread_mutex_lock(&m_mutex);
+		while (m_count <= 0) {
+			if (pthread_cond_timedwait(&m_cond, &m_mutex, &ts) != 0) {
+				break;  // ETIMEDOUT (or EINTR): fall through and report no token
+			}
+		}
+		if (m_count > 0) {
+			--m_count;
+			acquired = true;
+		}
+		pthread_mutex_unlock(&m_mutex);
+		return acquired;
+	}
+
+	void signal(int count = 1)
+	{
+		pthread_mutex_lock(&m_mutex);
+		m_count += count;
+		pthread_mutex_unlock(&m_mutex);
+		// One waiter per token; a batch release has to wake them all.
+		if (count == 1) {
+			pthread_cond_signal(&m_cond);
+		}
+		else {
+			pthread_cond_broadcast(&m_cond);
 		}
 	}
 };

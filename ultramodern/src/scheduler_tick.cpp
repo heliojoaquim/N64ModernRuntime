@@ -25,6 +25,14 @@ extern "C" uint32_t ultramodern_cosim_deliver_due_rcp_events(uint8_t* rdram);
 extern "C" uint32_t ultramodern_cosim_advance_due_vi(uint8_t* rdram, uint32_t allow_time_advance);
 #endif
 
+// T1: VI frame counter lives at global scope in ultramodern/src/events.cpp.
+// Declared here (NOT inside the anonymous namespace below) so the reference
+// binds to the real global, not an anonymous-namespace extern. Same for the two
+// extern "C" getters (threads.cpp / rt64).
+extern uint64_t total_vis;
+extern "C" uint64_t ultramodern_switch_count(void);
+extern "C" uint64_t rt64_present_count(void);
+
 namespace {
 
 // Read-mostly flag set by host monitor when no game-thread context
@@ -105,6 +113,12 @@ uint32_t load_mem_word(uint8_t* rdram, uint64_t vaddr) {
 extern "C" int ultramodern_monitor_pump(RDRAM_ARG1);
 extern "C" uint32_t ultramodern_baton_owner_value(void);
 extern "C" uint64_t ultramodern_vi_wakes(void);
+
+// T1 perf log: previous snapshot for the 5 s deltas (constant-init, no guard).
+static uint64_t g_perf_last_ms = 0;
+static uint64_t g_perf_prev_vis = 0;
+static uint64_t g_perf_prev_present = 0;
+static uint64_t g_perf_prev_sw = 0;
 
 // Trace rate limit for the pump: first 8, then every 64th.
 static int g_pump_ok_n = 0;
@@ -191,6 +205,46 @@ void monitor_func() {
                               "(baton claimed by monitor)",
                               (unsigned long long)ultramodern_vi_wakes(),
                               pumped == 1 ? 1 : 0);
+            }
+        }
+
+        // ── T1: 5-second perf log (the user's on-console instrument) ────────
+        // VI clock (total_vis, expect ~300 per 5 s at 60 Hz), the REAL presented
+        // frame count from rt64's swapChain->present, context switches, and the
+        // active PC of t3/t4. Emitted once per 5 s of steady_clock after the game
+        // has actually resumed.
+        if (g_last_switch_ms.load(std::memory_order_relaxed) != 0) {
+            const uint64_t now = now_ms();
+            if (g_perf_last_ms == 0) {
+                g_perf_last_ms = now;
+            }
+            else if (now - g_perf_last_ms >= 5000) {
+                const uint64_t window_ms = now - g_perf_last_ms;
+                g_perf_last_ms = now;
+                const uint64_t vis = total_vis;
+                const uint64_t presents = rt64_present_count();
+                const uint64_t switches = ultramodern_switch_count();
+                const uint32_t dvis = (uint32_t)(vis - g_perf_prev_vis);
+                const uint32_t dpresent = (uint32_t)(presents - g_perf_prev_present);
+                const uint32_t dsw = (uint32_t)(switches - g_perf_prev_sw);
+                g_perf_prev_vis = vis;
+                g_perf_prev_present = presents;
+                g_perf_prev_sw = switches;
+                uint32_t t3pc = 0, t4pc = 0;
+                ultramodern_loop_checkpoint_event cp3{};
+                if (ultramodern_loop_checkpoint_get(3, &cp3)) t3pc = cp3.pc;
+                ultramodern_loop_checkpoint_event cp4{};
+                if (ultramodern_loop_checkpoint_get(4, &cp4)) t4pc = cp4.pc;
+                const double fps = (window_ms > 0)
+                    ? ((double)dpresent * 1000.0 / (double)window_ms) : 0.0;
+                psr_trace_now("[perf] vis=%llu (last 5s: %u) | switches=%llu (last 5s: %u) "
+                              "| pc ativo: t3=%u t4=%u",
+                              (unsigned long long)vis, (unsigned)dvis,
+                              (unsigned long long)switches, (unsigned)dsw, t3pc, t4pc);
+                psr_trace_now("[perf] present_fps=%.1f (%u presents in %lldms) | "
+                              "vis_delta=%u present_delta=%u switches_delta=%u",
+                              fps, (unsigned)dpresent, (long long)window_ms,
+                              (unsigned)dvis, (unsigned)dpresent, (unsigned)dsw);
             }
         }
 #endif

@@ -206,6 +206,11 @@ extern "C" uint32_t ultramodern_baton_owner_value(void) {
     return (uint32_t)__atomic_load_n(&g_baton_owner, __ATOMIC_RELAXED);
 }
 
+// T1: cumulative context switches, for the 5 s [perf] line (scheduler_tick).
+extern "C" uint64_t ultramodern_switch_count(void) {
+    return (uint64_t)__atomic_load_n(&g_switch_count, __ATOMIC_RELAXED);
+}
+
 // 0 = baton busy (nothing done), 1 = delivered and woke a thread, 2 = drained
 // but nothing was runnable.
 extern "C" int ultramodern_monitor_pump(RDRAM_ARG1) {

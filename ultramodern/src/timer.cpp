@@ -57,6 +57,19 @@ struct {
 } g_timer;
 
 #if defined(__ORBIS__)
+// ── osGetTime / osGetCount audit counters (PS4-only) ────────────────────────
+// Constant-initialised (no guard) atomics: the [perf] block in scheduler_tick.cpp
+// samples them every 5 s to prove on-console that OSTime (46,875 ticks/ms) really
+// advances at the wall-clock rate and that the guest is reading it.
+static std::atomic<uint64_t> g_ostime_calls{0};
+static std::atomic<uint64_t> g_ostime_last{0};
+static std::atomic<uint64_t> g_osgetcount_calls{0};
+static std::atomic<uint64_t> g_ossettime_calls{0};
+static std::atomic<int64_t> g_ossettime_last{0};
+static std::atomic<uint64_t> g_ossettimer_calls{0};
+#endif
+
+#if defined(__ORBIS__)
 // Constant-initialized boot markers (no guard: see ps4_trace.hpp).
 static int g_timer_first_fire_logged = 0;
 static int g_timer_idle_logged = 0;
@@ -249,6 +262,9 @@ extern "C" u32 osGetCount() {
 #ifdef N64_COSIM
     ultramodern_cosim_advance_time_ticks(kCosimTimeReadCost);
 #endif
+#if defined(__ORBIS__)
+    g_osgetcount_calls.fetch_add(1, std::memory_order_relaxed);
+#endif
     // osGetCount is allowed to wrap, so truncating the 64-bit tick count is fine.
     return (uint32_t)time_now();
 }
@@ -261,15 +277,31 @@ extern "C" OSTime osGetTime() {
 #ifdef N64_COSIM
     ultramodern_cosim_advance_time_ticks(kCosimTimeReadCost);
 #endif
+#if defined(__ORBIS__)
+    // Audit counters: let the [perf] log prove the ticks/5 s rate on-console
+    // (see ultramodern_psr_ostime_* below and scheduler_tick.cpp).
+    const uint64_t v = time_now() - ostime_offset;
+    g_ostime_last.store(v, std::memory_order_relaxed);
+    g_ostime_calls.fetch_add(1, std::memory_order_relaxed);
+    return v;
+#else
     return time_now() - ostime_offset;
+#endif
 }
 
 extern "C" void osSetTime(OSTime t) {
+#if defined(__ORBIS__)
+    g_ossettime_calls.fetch_add(1, std::memory_order_relaxed);
+    g_ossettime_last.store((int64_t)t, std::memory_order_relaxed);
+#endif
     ostime_offset = time_now() - t;
 }
 
 extern "C" int osSetTimer(RDRAM_ARG PTR(OSTimer) t_, OSTime countdown, OSTime interval, PTR(OSMesgQueue) mq, OSMesg msg) {
     OSTimer* t = TO_PTR(OSTimer, t_);
+#if defined(__ORBIS__)
+    g_ossettimer_calls.fetch_add(1, std::memory_order_relaxed);
+#endif
 
     // A zero countdown means the first fire is one interval away; otherwise it is
     // the countdown away.
@@ -289,6 +321,33 @@ extern "C" int osStopTimer(RDRAM_ARG PTR(OSTimer) t_) {
     // TODO don't blindly return 0 here; requires some response from the timer thread to know what the returned value was
     return 0;
 }
+
+#if defined(__ORBIS__)
+// Read-only probes consumed by the 5 s [perf] block (scheduler_tick.cpp).
+// time_now() is the same monotonic tick source osGetTime() is built on, so a
+// 5 s window must advance by 5 s * 46,875 ticks/ms = 234,375,000 ticks.
+extern "C" uint64_t ultramodern_psr_time_now_ticks(void) {
+    return time_now();
+}
+extern "C" uint64_t ultramodern_psr_ostime_calls(void) {
+    return g_ostime_calls.load(std::memory_order_relaxed);
+}
+extern "C" uint64_t ultramodern_psr_ostime_last(void) {
+    return g_ostime_last.load(std::memory_order_relaxed);
+}
+extern "C" uint64_t ultramodern_psr_osgetcount_calls(void) {
+    return g_osgetcount_calls.load(std::memory_order_relaxed);
+}
+extern "C" uint64_t ultramodern_psr_ossettime_calls(void) {
+    return g_ossettime_calls.load(std::memory_order_relaxed);
+}
+extern "C" int64_t ultramodern_psr_ossettime_last(void) {
+    return g_ossettime_last.load(std::memory_order_relaxed);
+}
+extern "C" uint64_t ultramodern_psr_ossettimer_calls(void) {
+    return g_ossettimer_calls.load(std::memory_order_relaxed);
+}
+#endif
 
 #ifdef _WIN32
 

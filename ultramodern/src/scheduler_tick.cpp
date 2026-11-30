@@ -114,11 +114,29 @@ extern "C" int ultramodern_monitor_pump(RDRAM_ARG1);
 extern "C" uint32_t ultramodern_baton_owner_value(void);
 extern "C" uint64_t ultramodern_vi_wakes(void);
 
+// T2: osGetTime audit probes (ultramodern/src/timer.cpp).
+extern "C" uint64_t ultramodern_psr_time_now_ticks(void);
+extern "C" uint64_t ultramodern_psr_ostime_calls(void);
+extern "C" uint64_t ultramodern_psr_ostime_last(void);
+extern "C" uint64_t ultramodern_psr_osgetcount_calls(void);
+extern "C" uint64_t ultramodern_psr_ossettime_calls(void);
+extern "C" int64_t ultramodern_psr_ossettime_last(void);
+extern "C" uint64_t ultramodern_psr_ossettimer_calls(void);
+
 // T1 perf log: previous snapshot for the 5 s deltas (constant-init, no guard).
 static uint64_t g_perf_last_ms = 0;
 static uint64_t g_perf_prev_vis = 0;
 static uint64_t g_perf_prev_present = 0;
 static uint64_t g_perf_prev_sw = 0;
+
+// T2 (osGetTime audit): previous snapshot of the timer probes in timer.cpp.
+// Every window must advance 5 s * 46,875 ticks/ms = 234,375,000 OSTime ticks.
+constexpr uint64_t kOstimeTicksPerMs = 46'875;
+static uint64_t g_perf_prev_clock = 0;
+static uint64_t g_perf_prev_ostime_last = 0;
+static uint64_t g_perf_prev_ostime_calls = 0;
+static uint64_t g_perf_prev_getcount_calls = 0;
+static uint64_t g_perf_prev_settimer_calls = 0;
 
 // Trace rate limit for the pump: first 8, then every 64th.
 static int g_pump_ok_n = 0;
@@ -217,6 +235,12 @@ void monitor_func() {
             const uint64_t now = now_ms();
             if (g_perf_last_ms == 0) {
                 g_perf_last_ms = now;
+                // T2: seed the osGetTime probes so the first window is a delta.
+                g_perf_prev_clock = ultramodern_psr_time_now_ticks();
+                g_perf_prev_ostime_last = ultramodern_psr_ostime_last();
+                g_perf_prev_ostime_calls = ultramodern_psr_ostime_calls();
+                g_perf_prev_getcount_calls = ultramodern_psr_osgetcount_calls();
+                g_perf_prev_settimer_calls = ultramodern_psr_ossettimer_calls();
             }
             else if (now - g_perf_last_ms >= 5000) {
                 const uint64_t window_ms = now - g_perf_last_ms;
@@ -245,6 +269,54 @@ void monitor_func() {
                               "vis_delta=%u present_delta=%u switches_delta=%u",
                               fps, (unsigned)dpresent, (long long)window_ms,
                               (unsigned)dvis, (unsigned)dpresent, (unsigned)dsw);
+
+                // ── T2: osGetTime / clock audit ──────────────────────────
+                // OSTime unit is 46,875 ticks/ms (N64 CP0 count), NOT us/ns: a
+                // true 5 s window must advance 234,375,000 ticks. `ratio` far
+                // from 1.000 means the clock feeding osGetTime (steady_clock ->
+                // clock_gettime(CLOCK_MONOTONIC) -> ps4_clock_wrap RDTSC) is
+                // wrong. `ostime_last` is the last value the guest read, so a
+                // ratio != 1.000 there means the guest is seeing a bad clock;
+                // ratio == 1.000 with few present frames means the throttle is
+                // not the clock.
+                const uint64_t clock_now = ultramodern_psr_time_now_ticks();
+                const uint64_t ot_calls = ultramodern_psr_ostime_calls();
+                const uint64_t ot_last = ultramodern_psr_ostime_last();
+                const uint64_t gc_calls = ultramodern_psr_osgetcount_calls();
+                const uint64_t st_calls = ultramodern_psr_ossettime_calls();
+                const int64_t st_last = ultramodern_psr_ossettime_last();
+                const uint64_t stm_calls = ultramodern_psr_ossettimer_calls();
+                const uint64_t dclock = clock_now - g_perf_prev_clock;
+                const uint64_t expect = window_ms * kOstimeTicksPerMs;
+                const double clock_ratio = (expect > 0)
+                    ? ((double)dclock / (double)expect) : 0.0;
+                const int64_t dot = (g_perf_prev_ostime_last != 0)
+                    ? (int64_t)(ot_last - g_perf_prev_ostime_last) : 0;
+                const double ot_ratio = (expect > 0 && dot > 0)
+                    ? ((double)dot / (double)expect) : 0.0;
+                // dclock ticks -> microseconds of guest time: * 1000 / 46875.
+                const double guest_ms = (double)dclock / (double)kOstimeTicksPerMs;
+                psr_trace_now("[perf] clock: ticks=%llu dticks=%llu exp=%llu "
+                              "ratio=%.3f (guest_ms=%.1f wall_ms=%lld)",
+                              (unsigned long long)clock_now, (unsigned long long)dclock,
+                              (unsigned long long)expect, clock_ratio,
+                              guest_ms, (long long)window_ms);
+                psr_trace_now("[perf] ostime: calls=%llu (+%llu) last=0x%llx "
+                              "dot=%lld ot_ratio=%.3f | getcount=%llu (+%llu) "
+                              "settime=%llu(set=%lld) settimer=%llu (+%llu)",
+                              (unsigned long long)ot_calls,
+                              (unsigned long long)(ot_calls - g_perf_prev_ostime_calls),
+                              (unsigned long long)ot_last, (long long)dot, ot_ratio,
+                              (unsigned long long)gc_calls,
+                              (unsigned long long)(gc_calls - g_perf_prev_getcount_calls),
+                              (unsigned long long)st_calls, (long long)st_last,
+                              (unsigned long long)stm_calls,
+                              (unsigned long long)(stm_calls - g_perf_prev_settimer_calls));
+                g_perf_prev_clock = clock_now;
+                g_perf_prev_ostime_last = ot_last;
+                g_perf_prev_ostime_calls = ot_calls;
+                g_perf_prev_getcount_calls = gc_calls;
+                g_perf_prev_settimer_calls = stm_calls;
             }
         }
 #endif

@@ -4162,6 +4162,8 @@ static bool addr_in_dynamic_code_window(uint32_t a) {
 constexpr int kDynJitFailedSlots = 32;
 static uint32_t g_dyn_jit_failed[kDynJitFailedSlots] = {};
 static uint32_t g_dyn_jit_failed_next = 0;
+static uint32_t g_b3_entered = 0;       // one-time B3-reachability trace latch
+static uint32_t g_selfheal_entered = 0; // one-time self-heal trace latch (dynamic window)
 
 static bool dyn_jit_already_failed(uint32_t a) {
     for (int i = 0; i < kDynJitFailedSlots; ++i) {
@@ -4329,6 +4331,17 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
             found = find_resident_enclosing_function(
                 addr, host, link_target, func_start_link);
         }
+#if defined(__ORBIS__)
+        // QA (dynjit never ran): if a dynamic-window miss is handled HERE, B3 is
+        // never reached — this tier consumed it. One line per boot names the
+        // enclosing function so the next run is conclusive.
+        if (addr >= 0x80400000u && addr < 0x80800000u &&
+            __atomic_exchange_n(&g_selfheal_entered, 1u, __ATOMIC_RELAXED) == 0) {
+            psr_trace_now("[lookup] self-heal tier (first dyn-window miss this boot): "
+                          "addr=0x%08X found=%d host=%p link=0x%08X start=0x%08X",
+                          addr, (int)found, (void*)host, link_target, func_start_link);
+        }
+#endif
         if (found && host != nullptr) {
             g_tier_self_heals.fetch_add(1, std::memory_order_relaxed);
             // Resume at the interior link vram via the generated dispatch
@@ -4382,10 +4395,25 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
     // ── B3: runtime JIT tier (tier 3 before the loud abort) ──────────────
     // No registered function and no resident enclosing function — a TRUE gap.
     // JIT the function from its resident rdram image, register it, and run it.
-    // DEFAULT ON (PSR_JIT_TIER=0 to force-disable). Eligible ONLY for static-
-    // section gaps (addr_in_resident_static_section); overlay-arena addresses
-    // are excluded and fall through to the graceful loud abort. On success we
-    // recover; on failure we fall through to the same loud abort as before.
+    // DEFAULT ON (PSR_JIT_TIER=0 to force-disable). Eligible for static-section
+    // gaps (addr_in_resident_static_section) and (T2) the dynamic RDRAM window;
+    // overlay-arena addresses are excluded and fall through to the graceful loud
+    // abort. On success we recover; on failure we fall through to the interpreter.
+#if defined(__ORBIS__)
+    // QA (dynjit never ran): one line per boot proving whether B3 is even reached
+    // for the miss that matters (0x80553100) and, if so, what the eligibility
+    // inputs were. If this line is absent, an earlier tier (self-heal/interp)
+    // consumed the miss before B3 — the bug to chase, separately from the JIT.
+    if (__atomic_exchange_n(&g_b3_entered, 1u, __ATOMIC_RELAXED) == 0) {
+        const uint32_t b3_addr = (uint32_t)g_self_heal_addr;
+        psr_trace_now("[lookup] B3 tier reached (first this boot): addr=0x%08X "
+                      "jit_tier=%d dyn_window=%d dyn_enabled=%d dyn_failed=%d",
+                      b3_addr, (int)jit_tier_enabled(),
+                      (int)addr_in_dynamic_code_window(b3_addr),
+                      (int)dyn_jit_enabled(),
+                      (int)dyn_jit_already_failed(b3_addr));
+    }
+#endif
     bool jit_eligible = false;
 #if defined(__ORBIS__)
     bool jit_dynamic = false;

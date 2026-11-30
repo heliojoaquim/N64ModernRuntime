@@ -61,29 +61,18 @@ static int g_thr_exited = 0;                  // cumulative host threads that re
 static int g_thr_destroyed_before_start = 0;  // cumulative subset of exited: body never ran
 static int g_thr_stop_self = 0;               // cumulative osStopThread(self) parks
 static int g_no_runnable_count = 0;           // times the running queue was empty
-// ── Empty-queue wait (lote 6.M) ─────────────────────────────────────────────
-// When every guest thread is parked, run_next_thread used to throw synchronously
-// — before any monitor tick could pump — so the host-side delivery queue had no
-// window. Under __ORBIS__ it now WAITS here instead, holding the baton (this
-// thread is the pump while it waits). Announced once per run; the per-lap line is
-// rate limited (first 8, then every 64th).
+// ── Empty-queue park (lote 6.M, simplified) ─────────────────────────────────
+// When every guest thread is parked, run_next_thread RELEASES the baton and
+// returns; the caller (run_next_thread_and_wait) then parks in
+// wait_for_resumed() on its own condvar. The scheduler monitor pump (50 ms tick,
+// ultramodern_monitor_pump) is the PRIMARY delivery mechanism: it claims the
+// now-free baton, drains the host external queue (do_send -> schedule_running_thread
+// queues the parked receiver) and signals that thread's context; it wakes,
+// reclaims the baton and runs. There is no active wait here, so no stall
+// watchdog applies — see the documented idle fallback in run_next_thread().
+// Announced once per park entry.
 static int g_empty_wait_announced = 0;        // constant-init
-static int g_empty_wait_laps = 0;             // constant-init
-static bool empty_wait_trace_due() {
-    const int v = __atomic_add_fetch(&g_empty_wait_laps, 1, __ATOMIC_RELAXED);
-    return v <= 8 || (v & 63) == 0;
-}
-// P-02/P-06 bounds for the empty-queue wait: a hard lap cap (covers a hot spin on
-// a reliable message that keeps failing to land) and a wall-clock idle limit
-// (covers a cold wait where nothing is ever posted).
-constexpr int kEmptyWaitMaxStallLaps = 200;
-constexpr long long kEmptyWaitIdleLimitMs = 30000;
 static int g_switch_count = 0;  // context switches, for the progress marker (P-05c)
-// Defined in mesgqueue.cpp.
-extern "C" uint32_t ultramodern_external_pending_count(void);
-extern "C" uint64_t ultramodern_vi_wakes(void);
-extern "C" uint32_t ultramodern_last_wake_mq(void);
-extern "C" int32_t ultramodern_last_wake_thread(void);
 // Defined in mesgqueue.cpp: threads parked inside a blocking osRecvMesg right now.
 extern "C" int psr_guest_blocked_on_recv(void);
 // ...and whether the CALLING thread is one of them (it is, at the throw site: it
@@ -188,12 +177,15 @@ static void baton_claim(const char* site) {
     }
 }
 
-// ── Monitor pump (lote 6.M) ──────────────────────────────────────────────────
+// ── Monitor pump (lote 6.M) — PRIMARY delivery when all guests park ──────────
 // The delivery model is push-only on the producer side (host threads enqueue into
 // external_messages) and pull-only on the guest side (os*Mesg / the tick drain
 // it). When the last guest thread parks, the puller disappears and the message
 // that would wake it sits in the host queue forever. The scheduler monitor is
-// the one host thread that keeps running, so it becomes the pump here.
+// the one host thread that keeps running, so it IS the pump: the run_next_thread
+// waiter-bomb was removed, so every parked thread now parks on its own condvar
+// and this monitor tick is what delivers the next runnable thread — the mechanism,
+// not a backstop.
 //
 // It uses the SAME baton as the guest threads — claim by CAS from 0, never by
 // stealing — so it can never step on a live owner: if a guest holds the baton
@@ -530,15 +522,28 @@ void resume_thread(RDRAM_ARG OSThread* t) {
 void run_next_thread(RDRAM_ARG1) {
     ultramodern::scheduler_trace_mark(PASS_RDRAM 123, ultramodern::running_queue, NULLPTR);
 #if defined(__ORBIS__)
-    // ── Wait instead of dying when the queue is empty (lote 6.M, QA CRITICAL) ──
+    // ── All guests parked: hand delivery to the monitor pump (lote 6.M) ───────
     // run_next_thread is called SYNCHRONOUSLY by the last thread that parks, so
-    // the throw below used to fire before any 50 ms monitor tick could run: the
-    // pump never had a window, and the ~vi_retrace lines seen after the crash were
-    // the VI thread running during the death window.
+    // the throw below used to fire before any 50 ms monitor tick could run.
     //
-    // The caller still HOLDS THE BATON here, so this thread IS the pump while it
-    // waits (the monitor's pump sees the baton busy and skips, which is correct).
-    // It drains host posts, which is exactly what would queue a runnable thread.
+    // The OLD fix held the baton here and slept in a 100 ms
+    // wait_for_external_message_timed() loop (the "waiter-bomb"): while it slept,
+    // every thread woken to resume spun up to 20000 sched_yields against the held
+    // baton (the VIOLATIONs "owner never released", each costing tens of ms) and
+    // then took it by force — that was the real slow-down, not the interpreter,
+    // and the baton was never actually free for the pump.
+    //
+    // Now: give the baton back and RETURN; the caller falls into
+    // wait_for_resumed() and the thread is STATIONARILY parked (no active wait,
+    // no spin, no watchdog). The scheduler monitor pump (50 ms tick,
+    // ultramodern_monitor_pump) is the PRIMARY delivery mechanism: it claims the
+    // free baton, drains the host external queue (do_send -> schedule_running_thread
+    // queues the parked receiver) and signals that thread's context; it wakes,
+    // reclaims the baton and runs. VI coalescing absorbs the <=50 ms latency.
+    //
+    // Fallback (documented): if the pump never delivers (no host post ever), every
+    // guest stays parked forever — the "game waiting for an event that never
+    // comes" state. Idle, not a crash: no CE-34878-0; the user closes the game.
     if (ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue)) {
         ultramodern::scheduler_trace_mark(PASS_RDRAM 124, ultramodern::running_queue, NULLPTR);
         OSThread* self = (ultramodern::this_thread() != NULLPTR)
@@ -559,80 +564,23 @@ void run_next_thread(RDRAM_ARG1) {
         // baton, and the monitor pump only acts when owner == 0. Release our own
         // claim first (the owner IS this thread — the release is a CAS on that
         // pointer), then return so the caller runs its normal end-of-body path.
-        // With the baton free again, the monitor pump is a real backstop for
-        // whoever is still parked (that was only claimed, not true, before).
+        // With the baton free again, the monitor pump delivers whoever is still
+        // parked (that was only claimed, not true, before).
         if (self->context == nullptr) {
             baton_release();
             return;
         }
         if (__atomic_exchange_n(&g_empty_wait_announced, 1, __ATOMIC_RELAXED) == 0) {
-            psr_trace_now("[sched] all guests parked - waiting for host events "
-                          "(the thrower becomes the pump), thread=%d parked_recv=%d pending=%u",
-                          self->id, psr_guest_blocked_on_recv(),
-                          (unsigned)ultramodern_external_pending_count());
+            psr_trace_now("[sched] all guests parked - the monitor pump owns delivery "
+                          "now (thread=%d parked_recv=%u)",
+                          self->id, (unsigned)psr_guest_blocked_on_recv());
         }
-        const auto idle_start = std::chrono::steady_clock::now();
-        int stall_laps = 0;
-        for (;;) {
-            const uint32_t pending_before = ultramodern_external_pending_count();
-            const uint64_t wakes_before = ultramodern_vi_wakes();
-            // Blocks up to 100 ms; returns as soon as one host message is
-            // delivered (do_send, which queues a parked receiver if it has one).
-            ultramodern::wait_for_external_message_timed(PASS_RDRAM1, 100);
-            const uint32_t pending_after = ultramodern_external_pending_count();
-            const uint64_t wakes_after = ultramodern_vi_wakes();
-            const bool woke = (wakes_after != wakes_before);
-            const bool delivered = woke || (pending_after != pending_before);
-            // QA N-01 (menor): log BEFORE the queue check. do_send queues the
-            // receiver inside the wait, so the queue is already non-empty here and
-            // the old order made this line unreachable.
-            if (woke && empty_wait_trace_due()) {
-                psr_trace_now("[sched] waiter delivered mq=%08x woke thread=%d (wakes=%llu)",
-                              (unsigned)ultramodern_last_wake_mq(),
-                              (int)ultramodern_last_wake_thread(),
-                              (unsigned long long)wakes_after);
-            }
-            if (!ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue)) {
-                break;  // somebody is runnable: normal handoff below
-            }
-            // Destroyed by someone ELSE while waiting (our own context was not
-            // null on entry): the standard termination path applies.
-            if (self->context == nullptr) {
-                osDestroyThread(PASS_RDRAM NULLPTR);
-            }
-            if (delivered) {
-                stall_laps = 0;
-            }
-            else {
-                // P-02 (QA HIGH): a RELIABLE message whose target queue is full (or
-                // whose mq is corrupt) is re-queued by deliver_or_requeue, so the
-                // next timed wait returns immediately and this loop would spin hot
-                // forever with no evidence. Back off progressively and bound it.
-                ++stall_laps;
-                if (stall_laps > 4) {
-                    sched_yield();
-                }
-                if (stall_laps > 8) {
-                    const uint32_t backoff_ms =
-                        (stall_laps < 50) ? (uint32_t)stall_laps : 50u;
-                    ultramodern::sleep_milliseconds(backoff_ms);
-                }
-                if (empty_wait_trace_due()) {
-                    psr_trace_now("[sched] empty-queue wait: drained=0 pending=%d laps=%d "
-                                  "(waiting for host events)", (unsigned)pending_after, stall_laps);
-                }
-            }
-            // P-02/P-06 (QA HIGH/MEDIUM): never spin (hot or cold) without a bound.
-            const long long idle_ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - idle_start).count();
-            if (stall_laps >= kEmptyWaitMaxStallLaps || idle_ms >= kEmptyWaitIdleLimitMs) {
-                psr_trace_now("[sched] idle-wait watchdog: laps=%d idle=%lldms pending=%u wakes=%llu "
-                              "- no host event became runnable; dumping census+ring and aborting",
-                              stall_laps, idle_ms, (unsigned)pending_after,
-                              (unsigned long long)wakes_after);
-                no_runnable_throw(PASS_RDRAM1);  // dumps census + ring tail, then throws
-            }
-        }
+        // Free the baton for the monitor pump, then return: run_next_thread_and_wait
+        // falls into wait_for_resumed() and this thread parks on its own condvar.
+        // The pump drains host posts and signals the parked receiver (see the
+        // monitor pump above); no active wait / watchdog here.
+        baton_release();
+        return;
     }
 #else
     if (ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue)) {

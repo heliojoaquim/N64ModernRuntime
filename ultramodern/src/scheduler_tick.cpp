@@ -138,10 +138,17 @@ void monitor_func() {
         // T1: once per second, print the guest PC of every thread that has a loop
         // checkpoint, and only when at least one of them changed since the last
         // sample (a still-spinning thread repeats silently, a moving one shows up).
+        //
+        // F-01: psr_trace_now, NOT psr_trace. The budgeted channel is consumed by
+        // "[thr] next=%d" (~15k lines in a run), so a 1/s line on it dies silently
+        // half way. The 1 Hz + "only when changed" rate already prevents flooding.
+        // F-02: the checkpoint carries its own timestamp; the age is printed with
+        // the PC so a stale sample (a parked thread's last back-edge) is obvious.
         if ((++g_pc_sample_tick % kPcSampleEveryTicks) == 0) {
             char pc_line[256];
             int n = std::snprintf(pc_line, sizeof(pc_line), "[sched] pc:");
             bool changed = false;
+            const uint64_t now = now_ms();
             for (uint32_t id = 1; id <= kPcSampleMaxThread && n > 0 &&
                                   n < (int)sizeof(pc_line); ++id) {
                 ultramodern_loop_checkpoint_event cp{};
@@ -152,11 +159,13 @@ void monitor_func() {
                     g_pc_last[id] = cp.pc;
                     changed = true;
                 }
+                const uint64_t age_ms = (now >= cp.ms) ? (now - cp.ms) : 0;
                 n += std::snprintf(pc_line + n, sizeof(pc_line) - (size_t)n,
-                                   " t%u=0x%08X", id, cp.pc);
+                                   " t%u=0x%08X (%llums)", id, cp.pc,
+                                   (unsigned long long)age_ms);
             }
             if (changed) {
-                psr_trace("%s", pc_line);
+                psr_trace_now("%s", pc_line);
             }
         }
 

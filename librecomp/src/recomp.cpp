@@ -730,17 +730,22 @@ void run_thread_function(uint8_t* rdram, uint64_t addr, uint64_t sp, uint64_t ar
 
 #if defined(__ORBIS__)
 // T2: __osPiGetAccess (0x80056840) / __osPiRelAccess (0x80056884) are libultra
-// internals with NO recompiled body and no other HLE wrapper. An indirect call to
-// them used to fall into the interpreter (raw libultra bytes, bypassing this
-// runtime's HLE) and the JIT tier tried to compile them — that attempt is what
-// emitted a call to address 0 (run #12: host_caller inside sljitLir.c). The PI
-// DMA path here is HLE, so the PI access semaphore is vestigial; both functions
-// are void/void, so a no-op is semantically correct and makes the LOOKUP SUCCEED
-// instead of falling through to the tiers.
-static void orbis_pi_access_noop(uint8_t* rdram, recomp_context* ctx) {
-    (void)rdram;
-    (void)ctx;
-}
+// internals with NO recompiled body. librecomp/src/pi.cpp:264-270 already defines
+// no-op `_recomp` wrappers for the same symbols, BUT the generated call sites do
+// not use them: they emit `LOOKUP_FUNC(0x80056840)` (e.g. funcs_102.c:43128,
+// funcs_136.c:28903, funcs_176.c x7 — the raw bodies of osEPiReadIo /
+// osEPiWriteIo / osCartRomInit), i.e. a DYNAMIC dispatch by vaddr. Those vaddrs
+// are absent from func_map, so the dynamic lookup missed, the interpreter ran the
+// raw libultra bytes (bypassing the HLE) and the JIT tier tried to compile them —
+// that attempt is what emitted the call to address 0 seen in run #12
+// (host_caller inside sljitLir.c).
+//
+// The fix is to put the EXISTING no-op wrappers into func_map at those vaddrs, so
+// the dynamic lookup resolves to them (no new handler, no duplicated semantics).
+// The PI DMA path here is HLE and the guest is cooperatively scheduled, so the PI
+// access semaphore is vestigial; both functions are void/void.
+extern "C" void __osPiGetAccess_recomp(uint8_t* rdram, recomp_context* ctx);
+extern "C" void __osPiRelAccess_recomp(uint8_t* rdram, recomp_context* ctx);
 #endif
 
 void init(uint8_t* rdram, recomp_context* ctx, gpr entrypoint) {
@@ -753,8 +758,8 @@ void init(uint8_t* rdram, recomp_context* ctx, gpr entrypoint) {
 #if defined(__ORBIS__)
     // Registered AFTER the first 1 MB load so nothing in that load can replace it
     // (the generated function table has no entry at these vaddrs anyway).
-    recomp::overlays::add_loaded_function((int32_t)0x80056840, orbis_pi_access_noop);
-    recomp::overlays::add_loaded_function((int32_t)0x80056884, orbis_pi_access_noop);
+    recomp::overlays::add_loaded_function((int32_t)0x80056840, __osPiGetAccess_recomp);
+    recomp::overlays::add_loaded_function((int32_t)0x80056884, __osPiRelAccess_recomp);
 #endif
 
     // Perform the opening 1MB DMA (ROM offset 0x1000 -> physical 0x10001000).

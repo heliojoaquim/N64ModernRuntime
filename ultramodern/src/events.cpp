@@ -29,6 +29,8 @@
 #include <cstdlib>
 #include <vector>
 
+#include "ultramodern/ps4_trace.hpp"
+
 #include "blockingconcurrentqueue.h"
 
 #include "ultramodern/ultra64.h"
@@ -834,6 +836,9 @@ void vi_thread_func() {
     // producing fresh audio and graphics lists.
     ultramodern::set_native_thread_priority(ultramodern::ThreadPriority::Critical);
     using namespace std::chrono_literals;
+#if defined(__ORBIS__)
+    psr_trace_now("[ev] vi thread entered (Critical)");
+#endif
 
     int remaining_retraces = 1;
 
@@ -1031,6 +1036,9 @@ static bool run_rsp_task_or_warn(RDRAM_ARG const OSTask* task) {
 void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_ready) {
     ultramodern::set_native_thread_name("SP Task Thread");
     ultramodern::set_native_thread_priority(ultramodern::ThreadPriority::Normal);
+#if defined(__ORBIS__)
+    psr_trace_now("[ev] task thread entered (Normal)");
+#endif
 
     // Let the thread that spawned us know we're up.
     thread_ready->signal();
@@ -1092,6 +1100,9 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
 
     ultramodern::set_native_thread_name("Gfx Thread");
     ultramodern::set_native_thread_priority(ultramodern::ThreadPriority::Normal);
+#if defined(__ORBIS__)
+    psr_trace_now("[ev] gfx thread entered (Normal)");
+#endif
 
     auto old_config = ultramodern::renderer::get_graphics_config();
 
@@ -1414,11 +1425,17 @@ void ultramodern::init_events(RDRAM_ARG ultramodern::renderer::WindowHandle wind
     events_context.rdram = rdram;
     events_context.sp.gfx_thread = std::thread{ gfx_thread_func, rdram, &gfx_thread_ready, window_handle };
     events_context.sp.task_thread = std::thread{ task_thread_func, rdram, &task_thread_ready };
+#if defined(__ORBIS__)
+    psr_trace_now("[ev] gfx+task threads created, waiting ready flags");
+#endif
 
     // Don't let the game proceed until both SP-side threads report ready, so no RSP task
     // can arrive before there's something to service it.
     gfx_thread_ready.wait();
     task_thread_ready.wait();
+#if defined(__ORBIS__)
+    psr_trace_now("[ev] gfx+task ready, setup_result=%d", (int)renderer_setup_result.load());
+#endif
 
     ultramodern::renderer::SetupResult setup_result = renderer_setup_result.load();
     if (setup_result != ultramodern::renderer::SetupResult::Success) {
@@ -1449,6 +1466,9 @@ void ultramodern::init_events(RDRAM_ARG ultramodern::renderer::WindowHandle wind
     }
 
     events_context.vi.thread = std::thread{ vi_thread_func };
+#if defined(__ORBIS__)
+    psr_trace_now("[ev] vi thread created");
+#endif
 }
 
 void ultramodern::join_event_threads() {

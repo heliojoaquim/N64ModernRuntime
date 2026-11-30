@@ -9,6 +9,7 @@
 
 #include "ultramodern/threads.hpp"
 #include "ultramodern/scheduler_tick.hpp"
+#include "ultramodern/ps4_trace.hpp"
 
 // Native APIs only used to set thread names for easier debugging
 #ifdef _WIN32
@@ -158,12 +159,22 @@ void run_next_thread(RDRAM_ARG1) {
     ultramodern::scheduler_trace_mark(PASS_RDRAM 123, ultramodern::running_queue, NULLPTR);
     if (ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue)) {
         ultramodern::scheduler_trace_mark(PASS_RDRAM 124, ultramodern::running_queue, NULLPTR);
+#if defined(__ORBIS__)
+        {
+            OSThread* blocked = TO_PTR(OSThread, ultramodern::this_thread());
+            psr_trace_now("[thr] THROW NoRunnable blocked_thread=%d (every guest thread is parked)",
+                          blocked ? blocked->id : -1);
+        }
+#endif
         throw std::runtime_error("No runnable threads remain!\n");
     }
 
     PTR(OSThread) to_run_ = ultramodern::thread_queue_pop(PASS_RDRAM ultramodern::running_queue);
     OSThread* to_run = TO_PTR(OSThread, to_run_);
     ultramodern::scheduler_trace_mark(PASS_RDRAM 125, ultramodern::running_queue, to_run_);
+#if defined(__ORBIS__)
+    psr_trace("[thr] next=%d", to_run->id);
+#endif
     debug_printf("[Scheduling] Handing control to thread %d\n", to_run->id);
     to_run->context->running.signal();
 }
@@ -187,6 +198,9 @@ void ultramodern::resume_thread_and_wait(RDRAM_ARG OSThread *t) {
 static void run_game_thread(RDRAM_ARG PTR(OSThread) self_, PTR(thread_func_t) entrypoint, PTR(void) arg, UltraThreadContext* ctx) {
     OSThread* self = TO_PTR(OSThread, self_);
     debug_printf("[Thread] Thread created: %d\n", self->id);
+#if defined(__ORBIS__)
+    psr_trace("[thr] host created id=%d pri=%d", self->id, self->priority);
+#endif
 
     // Publish our identity into thread-local state before anything the scheduler can observe.
     thread_self = self_;
@@ -236,6 +250,9 @@ static void run_game_thread(RDRAM_ARG PTR(OSThread) self_, PTR(thread_func_t) en
 extern "C" void osStartThread(RDRAM_ARG PTR(OSThread) t_) {
     OSThread* t = TO_PTR(OSThread, t_);
     debug_printf("[os] Start Thread %d\n", t->id);
+#if defined(__ORBIS__)
+    psr_trace("[thr] start id=%d in_game=%d", t->id, thread_self != NULLPTR ? 1 : 0);
+#endif
 
     if (thread_self) {
         // Invoked from inside a game thread: enqueue and let the scheduler decide.
@@ -257,6 +274,9 @@ extern "C" void osStartThread(RDRAM_ARG PTR(OSThread) t_) {
 
 extern "C" void osCreateThread(RDRAM_ARG PTR(OSThread) t_, OSId id, PTR(thread_func_t) entrypoint, PTR(void) arg, PTR(void) sp, OSPri pri) {
     debug_printf("[os] Create Thread %d\n", id);
+#if defined(__ORBIS__)
+    psr_trace("[thr] create id=%d pri=%d", id, pri);
+#endif
     OSThread *t = TO_PTR(OSThread, t_);
 
     {

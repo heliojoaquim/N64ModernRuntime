@@ -519,14 +519,21 @@ void run_next_thread(RDRAM_ARG1) {
         if (self == nullptr) {
             no_runnable_throw(PASS_RDRAM1);
         }
-        // P-01 (QA HIGH): a thread that has ALREADY cleared its own context is
-        // ending its body (run_game_thread tail). That is not a destroy, and
+        // P-01/N-01 (QA HIGH): a thread that has ALREADY cleared its own context
+        // is ending its body (run_game_thread tail). That is not a destroy, and
         // re-entering osDestroyThread(NULLPTR) here threw thread_terminated with
         // no handler above it (the tail call is outside the body's try) =>
-        // std::terminate. Return instead: the caller runs its normal end-of-body
-        // path (context teardown + cleanup_thread). The monitor pump is the
-        // backstop that wakes whoever is still parked.
+        // std::terminate.
+        //
+        // N-01: this thread still OWNS THE BATON. Returning without releasing it
+        // froze the whole process silently: cleanup_thread/exit do not touch the
+        // baton, and the monitor pump only acts when owner == 0. Release our own
+        // claim first (the owner IS this thread — the release is a CAS on that
+        // pointer), then return so the caller runs its normal end-of-body path.
+        // With the baton free again, the monitor pump is a real backstop for
+        // whoever is still parked (that was only claimed, not true, before).
         if (self->context == nullptr) {
+            baton_release();
             return;
         }
         if (__atomic_exchange_n(&g_empty_wait_announced, 1, __ATOMIC_RELAXED) == 0) {
@@ -543,6 +550,19 @@ void run_next_thread(RDRAM_ARG1) {
             // Blocks up to 100 ms; returns as soon as one host message is
             // delivered (do_send, which queues a parked receiver if it has one).
             ultramodern::wait_for_external_message_timed(PASS_RDRAM1, 100);
+            const uint32_t pending_after = ultramodern_external_pending_count();
+            const uint64_t wakes_after = ultramodern_vi_wakes();
+            const bool woke = (wakes_after != wakes_before);
+            const bool delivered = woke || (pending_after != pending_before);
+            // QA N-01 (menor): log BEFORE the queue check. do_send queues the
+            // receiver inside the wait, so the queue is already non-empty here and
+            // the old order made this line unreachable.
+            if (woke && empty_wait_trace_due()) {
+                psr_trace_now("[sched] waiter delivered mq=%08x woke thread=%d (wakes=%llu)",
+                              (unsigned)ultramodern_last_wake_mq(),
+                              (int)ultramodern_last_wake_thread(),
+                              (unsigned long long)wakes_after);
+            }
             if (!ultramodern::thread_queue_empty(PASS_RDRAM ultramodern::running_queue)) {
                 break;  // somebody is runnable: normal handoff below
             }
@@ -551,18 +571,8 @@ void run_next_thread(RDRAM_ARG1) {
             if (self->context == nullptr) {
                 osDestroyThread(PASS_RDRAM NULLPTR);
             }
-            const uint32_t pending_after = ultramodern_external_pending_count();
-            const uint64_t wakes_after = ultramodern_vi_wakes();
-            const bool woke = (wakes_after != wakes_before);
-            const bool delivered = woke || (pending_after != pending_before);
             if (delivered) {
                 stall_laps = 0;
-                if (woke && empty_wait_trace_due()) {
-                    psr_trace_now("[sched] waiter delivered mq=%08x woke thread=%d (wakes=%llu)",
-                                  (unsigned)ultramodern_last_wake_mq(),
-                                  (int)ultramodern_last_wake_thread(),
-                                  (unsigned long long)wakes_after);
-                }
             }
             else {
                 // P-02 (QA HIGH): a RELIABLE message whose target queue is full (or

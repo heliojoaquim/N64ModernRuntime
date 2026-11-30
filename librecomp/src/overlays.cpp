@@ -4437,6 +4437,33 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
     // fold-back telemetry, so the self-heal stays silent.
     {
         const uint32_t addr = g_self_heal_addr;
+#if defined(__ORBIS__)
+        // ── Synthetic fragment for a DYNAMIC-window interior/method pointer ──
+        // Run #13-2 dump: 0x80553100 is a fragment trampoline (`j <body>; nop;
+        // FRAGMENT ...`) the game DMA-copied into RDRAM and calls by pointer. The
+        // enclosing-function self-heal below dispatches the section's recompiled
+        // function (for this address link==start, so it runs from its START — the
+        // WRONG semantics for a method pointer). Compile the EXACT bytes at this
+        // address instead (the synthetic fragment: body discovery from the RDRAM
+        // bytes to the jr ra) and register it, so the next calls resolve natively
+        // via func_map. If the bytes are not compilable (data), fall back to the
+        // existing self-heal (no regression).
+        if (addr_in_dynamic_code_window(addr) && dyn_jit_enabled() &&
+            !dyn_jit_already_failed(addr)) {
+            std::string jit_err;
+            recomp_func_t* jitted = jit_compile_function(addr, rdram, jit_err);
+            if (jitted != nullptr) {
+                dyn_jit_track(addr);
+                psr_trace_now("[dynjit] interior 0x%08X -> native fragment from exact "
+                              "bytes (registered)", addr);
+                jitted(rdram, ctx);
+                return;
+            }
+            dyn_jit_mark_failed(addr);
+            psr_trace_now("[dynjit] interior 0x%08X not compilable: %s "
+                          "(falling back to self-heal/interp)", addr, jit_err.c_str());
+        }
+#endif
         recomp_func_t* host = nullptr;
         uint32_t link_target = 0;
         uint32_t func_start_link = 0;

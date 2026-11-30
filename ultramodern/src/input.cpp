@@ -3,6 +3,7 @@
 #include "ultramodern/input.hpp"
 #include "ultramodern/ultra64.h"
 #include "ultramodern/ultramodern.hpp"
+#include "ultramodern/ps4_trace.hpp"   // psr_trace_now: no-op off-target
 
 static ultramodern::input::callbacks_t input_callbacks {};
 
@@ -98,6 +99,23 @@ extern "C" s32 osContInit(RDRAM_ARG PTR(OSMesgQueue) mq, u8* bitpattern, PTR(OSC
 
     __osContGetInitData(bitpattern, data);
 
+#if defined(__ORBIS__)
+    // Guest side of the "controller not connected" report: whatever the adapter
+    // said reaches the game through this pattern byte. Logged once, on the first
+    // init (the game re-reads it, the interesting value is the first one).
+    {
+        static int cont_init_logged = 0;   // constant-init
+        if (__atomic_exchange_n(&cont_init_logged, 1, __ATOMIC_RELAXED) == 0) {
+            psr_trace_now("[cont] osContInit pattern=0x%02X err0=%d err1=%d err2=%d err3=%d",
+                          (unsigned)*bitpattern,
+                          data ? (int)data[0].err_no : -1,
+                          data ? (int)data[1].err_no : -1,
+                          data ? (int)data[2].err_no : -1,
+                          data ? (int)data[3].err_no : -1);
+        }
+    }
+#endif
+
     return 0;
 }
 
@@ -156,6 +174,17 @@ extern "C" void osContGetReadData(OSContPad *data) {
             data[controller].err_no =  CONT_NO_RESPONSE_ERROR; // CHNL_ERR_NORESP >> 4
         }
     }
+
+#if defined(__ORBIS__)
+    // First read as the game sees it: what the PIF layer reports for port 0.
+    {
+        static int cont_read_logged = 0;   // constant-init
+        if (__atomic_exchange_n(&cont_read_logged, 1, __ATOMIC_RELAXED) == 0 && data != nullptr) {
+            psr_trace_now("[cont] first osContGetReadData: p0 buttons=0x%04X err=%d",
+                          (unsigned)data[0].button, (int)data[0].err_no);
+        }
+    }
+#endif
 }
 
 /* Rumble */

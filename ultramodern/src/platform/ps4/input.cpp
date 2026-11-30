@@ -9,10 +9,21 @@
 
 #include "input_mapping.hpp"
 #include "system.hpp"
+#include "ultramodern/ps4_trace.hpp"   // psr_trace_now: no-op off-target
 
 namespace {
 constexpr int kControllerCount = 4;
 constexpr int32_t kNoPadHandle = -1;
+
+// Instrumentation (run #15: the game reports "controller not connected" and every
+// step of this path failed silently or through stderr only). All latches are
+// constant-initialized: no guard variables.
+int pad_trace_user_logged = 0;
+int pad_trace_init_logged = 0;
+int pad_trace_open_done[kControllerCount] = {0};
+int pad_trace_read_done[kControllerCount] = {0};
+int pad_trace_conn_done[kControllerCount] = {0};
+int pad_trace_disc_done[kControllerCount] = {0};
 
 struct PadSlot {
     int32_t handle = kNoPadHandle;
@@ -45,15 +56,25 @@ bool initialize_pad_locked() {
     }
 
     int32_t result = ultramodern::platform::ps4::detail::get_initial_user(&pad_state.user_id);
+    if (__atomic_exchange_n(&pad_trace_user_logged, 1, __ATOMIC_RELAXED) == 0) {
+        psr_trace_now("[pad] get_initial_user rc=0x%08X user_id=0x%08X",
+                      (unsigned)result, (unsigned)pad_state.user_id);
+    }
     if (result != 0) {
         log_error_once("sceUserServiceGetInitialUser", result);
         return false;
     }
     if (pad_state.user_id == ORBIS_USER_SERVICE_USER_ID_INVALID) {
+        // Used to be a silent dead end: the pad can never open without a user.
+        psr_trace_now("[pad] get_initial_user returned INVALID user_id (0x%08X) - "
+                      "scePadOpen cannot work", (unsigned)pad_state.user_id);
         return false;
     }
 
     result = scePadInit();
+    if (__atomic_exchange_n(&pad_trace_init_logged, 1, __ATOMIC_RELAXED) == 0) {
+        psr_trace_now("[pad] scePadInit rc=0x%08X", (unsigned)result);
+    }
     if (result != 0) {
         log_error_once("scePadInit", result);
         return false;
@@ -87,6 +108,10 @@ void refresh_pads_locked() {
         if (slot.handle == kNoPadHandle) {
             slot.handle = scePadOpen(
                 pad_state.user_id, ORBIS_PAD_PORT_TYPE_STANDARD, index, nullptr);
+            if (__atomic_exchange_n(&pad_trace_open_done[index], 1, __ATOMIC_RELAXED) == 0) {
+                psr_trace_now("[pad] scePadOpen slot=%d user=0x%08X rc=0x%08X",
+                              index, (unsigned)pad_state.user_id, (unsigned)slot.handle);
+            }
             if (slot.handle < 0) {
                 slot.connected = false;
                 continue;
@@ -95,11 +120,30 @@ void refresh_pads_locked() {
 
         OrbisPadData data{};
         const int32_t result = scePadRead(slot.handle, &data, 1);
-        if (result != 0 || data.connected == 0) {
+        if (__atomic_exchange_n(&pad_trace_read_done[index], 1, __ATOMIC_RELAXED) == 0) {
+            psr_trace_now("[pad] scePadRead slot=%d rc=%d connected=%d buttons=0x%08X",
+                          index, (int)result, (int)data.connected, (unsigned)data.buttons);
+        }
+        // The rc convention of this call is not documented by the bundle's header
+        // (some Sony builds return 0 on success, others the record count). Treating
+        // "!= 0" as failure rejected a successful 1-record read and closed the pad
+        // on every poll — a silent "controller not connected". Only a NEGATIVE rc
+        // is an error now; an absent pad still shows up as data.connected == 0.
+        if (result < 0 || data.connected == 0) {
+            if (slot.connected &&
+                __atomic_exchange_n(&pad_trace_disc_done[index], 1, __ATOMIC_RELAXED) == 0) {
+                psr_trace_now("[pad] slot=%d DISCONNECTED (rc=%d connected=%d)",
+                              index, (int)result, (int)data.connected);
+            }
             close_pad_locked(slot);
             continue;
         }
 
+        if (!slot.connected &&
+            __atomic_exchange_n(&pad_trace_conn_done[index], 1, __ATOMIC_RELAXED) == 0) {
+            psr_trace_now("[pad] slot=%d CONNECTED (rc=%d buttons=0x%08X)",
+                          index, (int)result, (unsigned)data.buttons);
+        }
         slot.data = data;
         slot.connected = true;
     }

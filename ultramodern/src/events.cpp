@@ -864,6 +864,16 @@ void vi_thread_func() {
         uint64_t new_total_vis = (time_now * (60 * ultramodern::get_speed_multiplier()) / 1000ms) + 1;
         total_vis = new_total_vis;
 
+#if defined(__ORBIS__)
+        // Boot marker (T4c): a heartbeat from the VI service (the other half of the
+        // time base: the game's retrace waits depend on this thread running). Every
+        // 60 ticks = once per simulated second, so the trace answers "was the VI
+        // clock alive at the moment the running queue drained?" without flooding.
+        if ((total_vis % 60) == 0) {
+            psr_trace_now("[ev] vi tick #%llu", (unsigned long long)total_vis);
+        }
+#endif
+
         // If the game hasn't started yet, OR has been marked started but
         // hasn't yet called osViSetMode (mode pointer still null), install
         // a dummy VI mode. The original guard (only when !is_game_started)

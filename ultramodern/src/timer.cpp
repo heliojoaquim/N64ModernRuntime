@@ -7,6 +7,7 @@
 #include "ultramodern/ultra64.h"
 #include "ultramodern/ultramodern.hpp"
 #include "ultramodern/ultra_trace.hpp"
+#include "ultramodern/ps4_trace.hpp"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -54,6 +55,12 @@ struct {
     std::thread thread;
     moodycamel::BlockingConcurrentQueue<TimerCommand> command_queue{};
 } g_timer;
+
+#if defined(__ORBIS__)
+// Constant-initialized boot markers (no guard: see ps4_trace.hpp).
+static int g_timer_first_fire_logged = 0;
+static int g_timer_idle_logged = 0;
+#endif
 
 // Convert a wall-clock duration into N64 counter ticks. Integer math keeps full
 // precision; at 46,875 ticks/ms the running product does not overflow a 64-bit
@@ -133,6 +140,12 @@ extern "C" uint64_t ultramodern_cosim_get_cpu_model_events(void) {
 void timer_thread(RDRAM_ARG1) {
     ultramodern::set_native_thread_name("Timer Thread");
     ultramodern::set_native_thread_priority(ultramodern::ThreadPriority::VeryHigh);
+#if defined(__ORBIS__)
+    // Boot marker (T4b): the timer thread is the ONLY source of osSetTimer
+    // deliveries. If it never enters, every guest timer wait is a permanent park
+    // and the queue can drain with the game still "waiting for a timeout".
+    psr_trace_now("[timer] thread entered (VeryHigh)");
+#endif
 
     // Keep the active timers sorted so the soonest deadline is always at begin().
     // Ties on timestamp are broken by guest address to give the set a total order.
@@ -166,6 +179,11 @@ void timer_thread(RDRAM_ARG1) {
 
         // With nothing scheduled, block until a command gives us a timer to track.
         while (pending.empty()) {
+#if defined(__ORBIS__)
+            if (__atomic_exchange_n(&g_timer_idle_logged, 1, __ATOMIC_RELAXED) == 0) {
+                psr_trace_now("[timer] idle: no pending timers, sleeping on the command queue");
+            }
+#endif
             g_timer.command_queue.wait_dequeue(command);
             apply_command(command);
         }
@@ -194,6 +212,13 @@ void timer_thread(RDRAM_ARG1) {
             // Always-on ring: runtime→guest timer delivery (see ultra_trace.hpp).
             recomp_ultra_trace_record("~timer_fire", 0,
                 (uint32_t)next->mq, (uint32_t)next->msg, (uint32_t)sent, (uint32_t)next_);
+#if defined(__ORBIS__)
+            if (__atomic_exchange_n(&g_timer_first_fire_logged, 1, __ATOMIC_RELAXED) == 0) {
+                psr_trace_now("[timer] first fire: mq=%08x msg=%08x send=%d (deadline was %lldms away)",
+                              (unsigned)next->mq, (unsigned)next->msg, (int)sent,
+                              (long long)std::chrono::duration_cast<std::chrono::milliseconds>(remaining).count());
+            }
+#endif
             // Periodic timers (non-zero interval) re-arm from the current time.
             if (next->interval != 0) {
                 next->timestamp = next->interval + time_now();

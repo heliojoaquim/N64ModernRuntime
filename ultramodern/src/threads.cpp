@@ -10,6 +10,9 @@
 #include "ultramodern/threads.hpp"
 #include "ultramodern/scheduler_tick.hpp"
 #include "ultramodern/ps4_trace.hpp"
+#if defined(__ORBIS__)
+#include "ultramodern/ultra_trace.hpp"  // ring dump at the NoRunnable throw
+#endif
 
 // Native APIs only used to set thread names for easier debugging
 #ifdef _WIN32
@@ -30,6 +33,38 @@ std::string ultramodern::threads::get_game_thread_name(const OSThread* t) {
 }
 
 extern "C" void bootproc();
+
+#if defined(__ORBIS__)
+// Guest-thread census for the "No runnable threads remain!" throw. Constant-
+// initialized on purpose (a function-local static with a dynamic initializer
+// needs a guard, and this libc++abi's guard aborts on first acquire from a
+// fresh pthread — see ps4_trace.hpp).
+static int g_thr_created = 0;   // osCreateThread calls
+static int g_thr_started = 0;   // osStartThread calls
+static int g_thr_exited = 0;    // guest bodies that returned/terminated
+static int g_no_runnable_count = 0;  // how many times the queue was found empty
+// Defined in mesgqueue.cpp: threads parked inside a blocking osRecvMesg right now.
+extern "C" int psr_guest_blocked_on_recv(void);
+
+// Last N libultra/OS events from the always-on ring (ultra_trace.hpp). Recorded
+// continuously from process start, so at the throw this answers "what did the
+// parked threads last do?" without arming anything.
+static void dump_ultra_trace_tail(int max_events) {
+    const uint64_t widx = recomp_ultra_trace_write_idx();
+    const uint64_t first = widx > (uint64_t)max_events ? widx - (uint64_t)max_events : 0;
+    psr_trace_now("[ring] ultra_trace: %llu events total, dumping %llu..%llu",
+                  (unsigned long long)widx, (unsigned long long)first, (unsigned long long)widx);
+    for (uint64_t i = first; i < widx; ++i) {
+        recomp_ultra_trace_event ev{};
+        const int fresh = recomp_ultra_trace_get(i, &ev);
+        psr_trace_now("[ring] #%llu %llums t%u %s pc=%08x a0=%08x a1=%08x%s",
+                      (unsigned long long)ev.seq, (unsigned long long)ev.ms,
+                      (unsigned)ev.thread_id, ev.name,
+                      (unsigned)ev.pc, (unsigned)ev.a0, (unsigned)ev.a1,
+                      fresh ? "" : " (stale)");
+    }
+}
+#endif
 
 thread_local bool is_main_thread = false;
 // True for threads that belong to the emulated game: the initial start thread and any created via osCreateThread.
@@ -194,8 +229,17 @@ void run_next_thread(RDRAM_ARG1) {
 #if defined(__ORBIS__)
         {
             OSThread* blocked = TO_PTR(OSThread, ultramodern::this_thread());
-            psr_trace_now("[thr] THROW NoRunnable blocked_thread=%d (every guest thread is parked)",
-                          blocked ? blocked->id : -1);
+            const int occurrence = __atomic_add_fetch(&g_no_runnable_count, 1, __ATOMIC_RELAXED);
+            psr_trace_now("[thr] THROW NoRunnable #%d blocked_thread=%d pri=%d state=%d "
+                          "queue=%08x queued=0 created=%d started=%d exited=%d parked_recv=%d",
+                          occurrence,
+                          blocked ? blocked->id : -1,
+                          blocked ? (int)blocked->priority : -1,
+                          blocked ? (int)blocked->state : -1,
+                          blocked ? (uint32_t)blocked->queue : 0u,
+                          g_thr_created, g_thr_started, g_thr_exited,
+                          psr_guest_blocked_on_recv());
+            dump_ultra_trace_tail(32);
         }
 #endif
         throw std::runtime_error("No runnable threads remain!\n");
@@ -275,6 +319,9 @@ static void run_game_thread(RDRAM_ARG PTR(OSThread) self_, PTR(thread_func_t) en
         run_next_thread(PASS_RDRAM1);
     }
 
+#if defined(__ORBIS__)
+    __atomic_add_fetch(&g_thr_exited, 1, __ATOMIC_RELAXED);
+#endif
     // Hand the context to the cleaner thread for join + delete.
     ultramodern::cleanup_thread(ctx);
 }
@@ -283,6 +330,7 @@ extern "C" void osStartThread(RDRAM_ARG PTR(OSThread) t_) {
     OSThread* t = TO_PTR(OSThread, t_);
     debug_printf("[os] Start Thread %d\n", t->id);
 #if defined(__ORBIS__)
+    __atomic_add_fetch(&g_thr_started, 1, __ATOMIC_RELAXED);
     psr_trace("[thr] start id=%d in_game=%d", t->id, thread_self != NULLPTR ? 1 : 0);
 #endif
 
@@ -307,6 +355,7 @@ extern "C" void osStartThread(RDRAM_ARG PTR(OSThread) t_) {
 extern "C" void osCreateThread(RDRAM_ARG PTR(OSThread) t_, OSId id, PTR(thread_func_t) entrypoint, PTR(void) arg, PTR(void) sp, OSPri pri) {
     debug_printf("[os] Create Thread %d\n", id);
 #if defined(__ORBIS__)
+    __atomic_add_fetch(&g_thr_created, 1, __ATOMIC_RELAXED);
     psr_trace("[thr] create id=%d pri=%d", id, pri);
 #endif
     OSThread *t = TO_PTR(OSThread, t_);

@@ -27,6 +27,16 @@
 #include "ultramodern/ultra64.h"
 #include "ultramodern/ultramodern.hpp"
 
+#if defined(__ORBIS__)
+// Guest threads parked inside a blocking osRecvMesg right now. Constant-init
+// (namespace scope) so no guard is emitted; read by the NoRunnable throw in
+// threads.cpp through psr_guest_blocked_on_recv().
+static int g_blocked_on_recv = 0;
+extern "C" int psr_guest_blocked_on_recv(void) {
+    return __atomic_load_n(&g_blocked_on_recv, __ATOMIC_RELAXED);
+}
+#endif
+
 // Unified post-mortem dump (src/main/post_mortem.cpp) — called from
 // the do_send corruption guard so we capture full state when a
 // corrupted OSMesgQueue ptr arrives.
@@ -574,7 +584,16 @@ bool do_recv(RDRAM_ARG PTR(OSMesgQueue) mq_, PTR(OSMesg) msg_, bool block) {
             ultramodern_cosim_scheduler_handoff_begin();
 #endif
             ultramodern::thread_queue_insert(PASS_RDRAM GET_MEMBER(OSMesgQueue, mq_, blocked_on_recv), ultramodern::this_thread());
+#if defined(__ORBIS__)
+            // Counted for the NoRunnable throw: "started - exited - parked_recv" is
+            // the number of guest threads that are neither running nor waiting on a
+            // message, which is what tells a healthy park apart from a lost handoff.
+            __atomic_add_fetch(&g_blocked_on_recv, 1, __ATOMIC_RELAXED);
+#endif
             ultramodern::run_next_thread_and_wait(PASS_RDRAM1);
+#if defined(__ORBIS__)
+            __atomic_sub_fetch(&g_blocked_on_recv, 1, __ATOMIC_RELAXED);
+#endif
         }
     }
 

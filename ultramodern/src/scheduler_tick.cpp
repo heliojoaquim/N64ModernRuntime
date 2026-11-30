@@ -15,6 +15,7 @@
 #include "ultramodern/ultra64.h"
 #include "ultramodern/ultramodern.hpp"
 #include "ultramodern/scheduler_tick.hpp"
+#include "ultramodern/ps4_trace.hpp"
 
 extern "C" uint32_t recomp_rsp_consume_preempt_skip_budget(void);
 #ifdef N64_COSIM
@@ -225,11 +226,21 @@ void ultramodern::init_scheduler_tick(RDRAM_ARG1) {
     g_rdram = rdram;
     if (g_monitor_started.exchange(true, std::memory_order_relaxed)) return;
     g_monitor_exit.store(false, std::memory_order_relaxed);
+#if defined(__ORBIS__)
+    // Boot marker (T4a): the voluntary-preemption monitor is the only thing that
+    // can hand a busy-waiting thread's slot to a queued one. If the trace shows
+    // "monitor on" and then a NoRunnable throw, the monitor is alive and the
+    // queue genuinely drained; if the line is missing, the tick never started.
+    psr_trace_now("[tick] monitor on (voluntary preemption started)");
+#endif
     g_monitor_thread = std::thread{monitor_func};
 }
 
 void ultramodern::join_scheduler_tick() {
     if (!g_monitor_started.load(std::memory_order_relaxed)) return;
+#if defined(__ORBIS__)
+    psr_trace_now("[tick] monitor off (shutdown)");
+#endif
     g_monitor_exit.store(true, std::memory_order_relaxed);
     if (g_monitor_thread.joinable()) {
         g_monitor_thread.join();

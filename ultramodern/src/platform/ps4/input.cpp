@@ -124,16 +124,31 @@ void refresh_pads_locked() {
             psr_trace_now("[pad] scePadRead slot=%d rc=%d connected=%d buttons=0x%08X",
                           index, (int)result, (int)data.connected, (unsigned)data.buttons);
         }
-        // The rc convention of this call is not documented by the bundle's header
-        // (some Sony builds return 0 on success, others the record count). Treating
-        // "!= 0" as failure rejected a successful 1-record read and closed the pad
-        // on every poll — a silent "controller not connected". Only a NEGATIVE rc
-        // is an error now; an absent pad still shows up as data.connected == 0.
-        if (result < 0 || data.connected == 0) {
+        // CONVENTION, measured on hardware in run #16: scePadRead returns the number
+        // of NEW EVENTS since the last poll, not a status. A DS4 sitting still
+        // returns 0 (and `data` is left zeroed), which the previous code read as
+        // "pad gone": it closed the handle and reopened it on every poll, and the
+        // guest saw CONT_NO_RESPONSE -> "Controller 1 is not connected".
+        //   rc < 0                 -> real error                -> close
+        //   rc == 0                -> no new event: KEEP the slot as it is (the
+        //                             previous sample in slot.data is still valid)
+        //   rc > 0, connected == 0 -> explicit disconnect       -> close
+        //   rc > 0, connected != 0 -> refresh the sample
+        if (result < 0) {
             if (slot.connected &&
                 __atomic_exchange_n(&pad_trace_disc_done[index], 1, __ATOMIC_RELAXED) == 0) {
-                psr_trace_now("[pad] slot=%d DISCONNECTED (rc=%d connected=%d)",
-                              index, (int)result, (int)data.connected);
+                psr_trace_now("[pad] slot=%d DISCONNECTED (rc=%d error)", index, (int)result);
+            }
+            close_pad_locked(slot);
+            continue;
+        }
+        if (result == 0) {
+            continue;  // no event: leave connected/data untouched
+        }
+        if (data.connected == 0) {
+            if (slot.connected &&
+                __atomic_exchange_n(&pad_trace_disc_done[index], 1, __ATOMIC_RELAXED) == 0) {
+                psr_trace_now("[pad] slot=%d DISCONNECTED (rc=%d connected=0)", index, (int)result);
             }
             close_pad_locked(slot);
             continue;

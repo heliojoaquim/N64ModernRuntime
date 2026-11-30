@@ -162,6 +162,22 @@ static struct {
     moodycamel::ConcurrentQueue<OSThread*> deleted_threads{};
 } events_context{};
 
+#if defined(__ORBIS__)
+// Task-cycle audit (T2): rate-limited traces (first 8, then 1/64) for the
+// submit -> run_task -> sp_complete/dp_complete chain. The point is to see
+// exactly where a task's completion dies: never submitted, submitted but never
+// dequeued, run failed, or DP completion never posted (send_dl blocked).
+static bool sptask_trace_due(int& counter) {
+    const int v = __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED);
+    return v <= 8 || (v & 63) == 0;
+}
+static int g_sptask_submit_n = 0;
+static int g_sptask_sp_n = 0;
+static int g_sptask_dp_n = 0;
+static int g_sptask_gfx_in_n = 0;
+static int g_sptask_gfx_out_n = 0;
+#endif
+
 ultramodern::renderer::ViRegs* ultramodern::renderer::get_vi_regs() {
     return &events_context.vi.update_screen_regs;
 }
@@ -1030,6 +1046,13 @@ void sp_complete(uint32_t task_type) {
     recomp_rsp_mark_sp_task_complete(rdram, task_type);
 
     std::lock_guard lock{ events_context.message_mutex };
+#if defined(__ORBIS__)
+    if (sptask_trace_due(g_sptask_sp_n)) {
+        psr_trace_now("[sptask] sp_complete type=%u -> mq=0x%08X msg=0x%08X",
+                      task_type, (unsigned)events_context.sp.mq,
+                      (unsigned)events_context.sp.msg);
+    }
+#endif
     // SP task completion is RELIABLE: it releases the gfx task in osScheduler.
     // Losing it lost-wakeups the pipeline, so it is never dropped (re-queued
     // until delivered) even if VI floods the shared queue. See post_rcp_event.
@@ -1044,6 +1067,13 @@ void dp_complete(uint32_t task_type) {
     recomp_rsp_mark_sp_task_complete(rdram, task_type);
 
     std::lock_guard lock{ events_context.message_mutex };
+#if defined(__ORBIS__)
+    if (sptask_trace_due(g_sptask_dp_n)) {
+        psr_trace_now("[sptask] dp_complete type=%u -> mq=0x%08X msg=0x%08X",
+                      task_type, (unsigned)events_context.dp.mq,
+                      (unsigned)events_context.dp.msg);
+    }
+#endif
     // DP (RDP FullSync) completion is RELIABLE — same reasoning as SP above.
     s32 sent = ultramodern::post_rcp_event(PASS_RDRAM events_context.dp.mq, events_context.dp.msg, /*coalescible=*/false);
     recomp_ultra_trace_record("~dp_done", 0,
@@ -1067,6 +1097,10 @@ static bool run_rsp_task_or_warn(RDRAM_ARG const OSTask* task) {
             "silent)\n", task->t.type);
         fflush(stderr);
     }
+#if defined(__ORBIS__)
+    psr_trace_now("[sptask] no host microcode for type=%u — dropping task "
+                  "(sp_complete is still posted by the caller)", task->t.type);
+#endif
     return false;
 }
 
@@ -1168,6 +1202,13 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
         if (events_context.action_queue.wait_dequeue_timed(action, 1ms)) {
             // Dispatch on the action variant.
             if (const auto* task_action = std::get_if<SpTaskAction>(&action)) {
+#if defined(__ORBIS__)
+                if (sptask_trace_due(g_sptask_gfx_in_n)) {
+                    psr_trace_now("[sptask] gfx dequeued type=%u -> send_dl "
+                                  "(sp_complete is posted first)",
+                                  (unsigned)task_action->task.t.type);
+                }
+#endif
                 // Enable instant present the first time a task arrives after the game starts.
                 if (ultramodern::is_game_started() && !enabled_instant_present) {
                     renderer_context->enable_instant_present();
@@ -1206,6 +1247,12 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
                     g_current_dl_entry_seq.fetch_add(1, std::memory_order_release);
                 }
                 renderer_context->send_dl(&task_action->task);
+#if defined(__ORBIS__)
+                if (sptask_trace_due(g_sptask_gfx_out_n)) {
+                    psr_trace_now("[sptask] gfx send_dl returned type=%u -> dp_complete",
+                                  (unsigned)task_action->task.t.type);
+                }
+#endif
 #ifdef N64_COSIM
                 if (task_action->cosim_gfx_seq != 0) {
                     uint64_t cur = cosim_gfx_rendered_seq.load(std::memory_order_acquire);
@@ -1420,6 +1467,14 @@ extern "C" uint64_t ultramodern_dp_complete_count(void);
 
 void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
     OSTask* task = TO_PTR(OSTask, task_);
+
+#if defined(__ORBIS__)
+    if (sptask_trace_due(g_sptask_submit_n)) {
+        psr_trace_now("[sptask] submitted type=%u flags=0x%X dl=0x%08X",
+                      (unsigned)task->t.type, (unsigned)task->t.flags,
+                      (unsigned)(uint32_t)(uintptr_t)task->t.data_ptr);
+    }
+#endif
 
     // Graphics tasks are routed to the action queue serviced by the gfx thread.
     if (task->t.type == M_GFXTASK) {

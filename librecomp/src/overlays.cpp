@@ -4039,6 +4039,36 @@ static bool jit_tier_enabled() {
     return enabled != 0;
 }
 
+#if defined(__ORBIS__)
+// T2 (miss-log rate limit) + T1 (first-hit byte dump) keyed by miss address.
+// The trace was flooded by [lookup] guest ra=... lines (0x80553100 and
+// 0x804FF060 alternating): a single "last address" slot would reset on every
+// switch and never rate-limit, so use a small per-address table. First hit per
+// address returns 1 (and dumps 64 bytes of RDRAM there, to tell code from data);
+// later hits count up. Only the first 8 are logged, then 1 in 256.
+// Constant-initialized (.bss/.data with literal init): no guard, no dynamic init.
+constexpr int kLookupRlSlots = 16;
+static uint32_t g_lookup_rl_key[kLookupRlSlots] = {};
+static uint32_t g_lookup_rl_val[kLookupRlSlots] = {};
+static uint32_t g_lookup_rl_next = 0;
+
+static uint32_t lookup_rate_count(uint32_t addr) {
+    for (int i = 0; i < kLookupRlSlots; ++i) {
+        if (g_lookup_rl_key[i] == addr && g_lookup_rl_val[i] != 0) {
+            return __atomic_add_fetch(&g_lookup_rl_val[i], 1, __ATOMIC_RELAXED);
+        }
+    }
+    // Not tracked yet: claim the next slot (ring). Benign under a race at the
+    // console's ~12 misses/s.
+    const uint32_t slot =
+        __atomic_fetch_add(&g_lookup_rl_next, 1, __ATOMIC_RELAXED) %
+        (uint32_t)kLookupRlSlots;
+    __atomic_store_n(&g_lookup_rl_key[slot], addr, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_lookup_rl_val[slot], 1, __ATOMIC_RELAXED);
+    return 1;
+}
+#endif
+
 static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
     // Captured before the self-heal/interp tiers can rewrite registers: this is
     // the return address of the recompiled caller that reached the bad pointer,
@@ -4071,9 +4101,35 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
             guest_pc_count = (uint32_t)cp.count;
         }
     }
-    psr_trace_now("[lookup] guest ra=0x%08X pc=0x%08X (pc_count=%u) host_caller=%p miss=0x%08X",
-                  entry_ra, guest_pc, guest_pc_count,
-                  __builtin_return_address(0), entry_miss);
+    // T2: rate-limited (first 8 per address, then 1/256); T1: first hit per
+    // address also dumps 64 bytes of RDRAM at the miss, so a trace shows whether
+    // the target is code (MIPS) or data (pointer/struct/zeros).
+    const uint32_t rl_n = lookup_rate_count(entry_miss);
+    if (rl_n <= 8u || (rl_n & 255u) == 0u) {
+        psr_trace_now("[lookup] guest ra=0x%08X pc=0x%08X (pc_count=%u) host_caller=%p miss=0x%08X (rl#%u)",
+                      entry_ra, guest_pc, guest_pc_count,
+                      __builtin_return_address(0), entry_miss, rl_n);
+    }
+    if (rl_n == 1u) {
+        // Same guest->host mapping MEM_W uses: (vaddr - 0x80000000) & 0x3FFFFFFF.
+        // Only dump inside the committed kseg0 window (offsets < 256 MiB here),
+        // so reading it can never touch reserved-but-unmapped memory.
+        const uint32_t off = (entry_miss - 0x80000000u) & 0x3FFFFFFFu;
+        if (rdram != nullptr && off < 0x10000000u) {
+            const uint32_t* w = reinterpret_cast<const uint32_t*>(rdram + off);
+            psr_trace_now("[lookup] dump miss=0x%08X off=0x%08X "
+                          "w0-7=%08X %08X %08X %08X %08X %08X %08X %08X",
+                          entry_miss, off, w[0], w[1], w[2], w[3], w[4], w[5],
+                          w[6], w[7]);
+            psr_trace_now("[lookup] dump miss=0x%08X w8-15=%08X %08X %08X %08X "
+                          "%08X %08X %08X %08X",
+                          entry_miss, w[8], w[9], w[10], w[11], w[12], w[13],
+                          w[14], w[15]);
+        } else {
+            psr_trace_now("[lookup] dump miss=0x%08X off=0x%08X (outside committed "
+                          "kseg0; no dump)", entry_miss, off);
+        }
+    }
 #endif
 
     // ── Interior-return self-heal (tier 2 before the loud abort) ─────────

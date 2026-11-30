@@ -100,6 +100,7 @@ void ultramodern::set_native_thread_priority(ThreadPriority pri) {
 }
 #elif defined(PSR_PLATFORM_PS4)
 #include <pthread.h>
+#include <orbis/libkernel.h>
 
 void ultramodern::set_native_thread_name(const std::string& name) {
     const int result = pthread_set_name_np(pthread_self(), name.c_str());
@@ -108,8 +109,39 @@ void ultramodern::set_native_thread_name(const std::string& name) {
     }
 }
 
+// The Orbis kernel schedules by priority: 256 (highest) .. 767 (lowest), and a
+// new thread starts at 700. Before this, the PS4 port was a no-op here, so the
+// VI thread that asks for Critical ran at the default and lost the race with
+// everything else — one of the ways every guest thread ends up parked
+// ("No runnable threads remain!"). Mapping taken from the Conker-PS4 port
+// (same N64Recomp+RT64+RADV stack), measured on hardware:
+//   Low=720, Normal=700, High=660, VeryHigh=640, Critical=620.
+// scePthreadSetprio is declared by the bundle's orbis/libkernel.h (line 683) and
+// exists in the import library this link uses (libkernel.so:0xf238, checked with
+// llvm-nm-18) — no hand-written prototype, no invented NID.
 void ultramodern::set_native_thread_priority(ThreadPriority pri) {
-    (void)pri;
+    int native = 700;  // ThreadPriority::Normal, and the kernel's own default
+    switch (pri) {
+        case ThreadPriority::Low:      native = 720; break;
+        case ThreadPriority::Normal:   native = 700; break;
+        case ThreadPriority::High:     native = 660; break;
+        case ThreadPriority::VeryHigh: native = 640; break;
+        case ThreadPriority::Critical: native = 620; break;
+    }
+
+    // constant-init on purpose: a function-local static with a dynamic
+    // initializer needs a guard, and this libc++abi's guard aborts when first
+    // acquired from a freshly created pthread (see ps4_trace.hpp).
+    static int traced = 0;
+    const bool first = __atomic_exchange_n(&traced, 1, __ATOMIC_RELAXED) == 0;
+
+    const int rc = scePthreadSetprio(pthread_self(), native);
+    if (first) {
+        psr_trace("[thr] prio map first call: pri=%d -> %d rc=%d", (int)pri, native, rc);
+    }
+    else if (rc != 0) {
+        debug_printf("[Thread] scePthreadSetprio(%d) failed: %d\n", native, rc);
+    }
 }
 #elif defined(__APPLE__)
 void ultramodern::set_native_thread_name(const std::string& name) {

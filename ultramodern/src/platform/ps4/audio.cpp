@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -18,20 +19,34 @@
 #include "ultramodern/ps4_trace.hpp"   // psr_trace_now: no-op off-target
 
 namespace {
-constexpr size_t kFramesPerBlock = 256;
-constexpr size_t kSamplesPerBlock = kFramesPerBlock * 2;
+// ── PS4 AudioOut rate: 48000 ONLY ───────────────────────────────────────────
+// The MAIN port (ORBIS_AUDIO_OUT_PORT_TYPE_MAIN) accepts exactly one sample
+// rate, 48000 Hz. Any other rate makes sceAudioOutOpen fail with
+// SCE_AUDIO_OUT_ERROR_INVALID_SAMPLE_FREQ (0x80260008) — measured in run #16:
+// the game first asks for 48000 (works) then switches the N64 AI to 32000, the
+// old code closed the port and reopened at 32000, and the open failed, leaving
+// the audio worker in failed state and every later queue_samples dropped
+// ("nothing on the TV"). Ref: shadPS4/RetroArch/vitasdk all hard-code 48000.
+//
+// Fix: open the port ONCE at 48000 and resample the guest's rate to it in
+// software. A rate change only updates the resampler; the port is never
+// reopened.
+constexpr uint32_t kOutputRate = 48000;
+constexpr size_t kOutputFramesPerBlock = 256;
+constexpr size_t kOutputSamplesPerBlock = kOutputFramesPerBlock * 2;
 constexpr size_t kMaxQueuedBlocks = 16;
-using AudioBlock = std::array<int16_t, kSamplesPerBlock>;
+using AudioBlock = std::array<int16_t, kOutputSamplesPerBlock>;
 
-// Audio-path instrumentation (run #17: the guest mixes — t4 runs n_alAuxBusPull —
-// but nothing reaches the TV, and every failure here only went to stderr, which
-// is a dead channel on the console). Constant-init latches, no guards.
+struct StereoFrame {
+    int16_t l;
+    int16_t r;
+};
+
+// Audio-path instrumentation (constant-init latches, no guards).
 int aud_trace_open_calls = 0;
 int aud_trace_freq_logged = 0;
-int aud_trace_open_logged = 0;
 int aud_trace_first_fill = 0;
 int aud_trace_first_out = 0;
-int aud_trace_out_samples = 0;
 uint64_t aud_trace_fills = 0;
 uint64_t aud_trace_outs = 0;
 uint64_t aud_trace_empty_submits = 0;
@@ -39,14 +54,15 @@ uint64_t aud_trace_empty_submits = 0;
 struct AudioState {
     std::mutex mutex;
     std::condition_variable changed;
-    std::deque<AudioBlock> queue;
-    AudioBlock partial{};
-    size_t partial_frames = 0;
+    std::deque<AudioBlock> queue;            // finished 48 kHz output blocks
+    AudioBlock partial{};                     // block being filled (48 kHz)
+    size_t partial_frames = 0;               // frames in partial
+    // Linear resampler: guest frames in, 48 kHz frames out.
+    std::deque<StereoFrame> resample_in;      // guest frames not yet consumed
+    double resample_pos = 0.0;               // fractional read position
     std::thread worker;
     int32_t handle = -1;
-    uint32_t active_rate = 0;
-    uint32_t requested_rate = 0;
-    uint32_t playing_rate = 0;
+    uint32_t input_rate = 0;                 // guest AI rate (e.g. 32000)
     std::chrono::steady_clock::time_point playing_since{};
     bool playing = false;
     bool running = false;
@@ -57,20 +73,20 @@ struct AudioState {
 AudioState audio_state;
 std::mutex audio_setup_mutex;
 
-int32_t open_audio(uint32_t sample_rate) {
+// Always opens at kOutputRate (the only rate MAIN accepts). `guest_rate` is only
+// for the trace line.
+int32_t open_audio(uint32_t guest_rate) {
     int32_t result = ultramodern::platform::ps4::detail::initialize_user_service();
     const int32_t user_rc = result;
     if (result != 0) {
-        std::fprintf(stderr, "[PS4] sceUserServiceInitialize failed: 0x%08x\n",
-                     static_cast<uint32_t>(result));
+        psr_trace_now("[aud] user service init failed: 0x%08X", (unsigned)result);
         return -1;
     }
 
     result = sceAudioOutInit();
     const int32_t init_rc = result;
     if (result != 0 && result != ORBIS_AUDIO_OUT_ERROR_ALREADY_INIT) {
-        std::fprintf(stderr, "[PS4] sceAudioOutInit failed: 0x%08x\n",
-                     static_cast<uint32_t>(result));
+        psr_trace_now("[aud] sceAudioOutInit failed: 0x%08X", (unsigned)result);
         return -1;
     }
 
@@ -78,18 +94,18 @@ int32_t open_audio(uint32_t sample_rate) {
         ORBIS_USER_SERVICE_USER_ID_SYSTEM,
         ORBIS_AUDIO_OUT_PORT_TYPE_MAIN,
         0,
-        static_cast<uint32_t>(kFramesPerBlock),
-        sample_rate,
+        static_cast<uint32_t>(kOutputFramesPerBlock),
+        kOutputRate,
         ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
-    if (__atomic_add_fetch(&aud_trace_open_calls, 1, __ATOMIC_RELAXED) <= 8 ||
-        (aud_trace_open_calls & 63) == 0) {
-        psr_trace_now("[aud] open rate=%u user_rc=0x%08X outinit_rc=0x%08X open_rc=0x%08X",
-                      (unsigned)sample_rate, (unsigned)user_rc, (unsigned)init_rc,
-                      (unsigned)handle);
+    if (__atomic_add_fetch(&aud_trace_open_calls, 1, __ATOMIC_RELAXED) <= 8) {
+        psr_trace_now("[aud] open guest_rate=%u out_rate=%u user_rc=0x%08X "
+                      "outinit_rc=0x%08X open_rc=0x%08X",
+                      (unsigned)guest_rate, (unsigned)kOutputRate, (unsigned)user_rc,
+                      (unsigned)init_rc, (unsigned)handle);
     }
     if (handle <= 0) {
-        std::fprintf(stderr, "[PS4] sceAudioOutOpen failed: 0x%08x\n",
-                     static_cast<uint32_t>(handle));
+        psr_trace_now("[aud] sceAudioOutOpen(48000) failed: 0x%08X "
+                      "(INVALID_SAMPLE_FREQ=0x80260008)", (unsigned)handle);
         return -1;
     }
     return handle;
@@ -99,14 +115,11 @@ void audio_worker() {
     while (true) {
         AudioBlock block{};
         int32_t handle = -1;
-        uint32_t requested_rate = 0;
-        bool reconfigure = false;
 
         {
             std::unique_lock lock{audio_state.mutex};
             audio_state.changed.wait(lock, [] {
                 return audio_state.stopping || audio_state.failed ||
-                       audio_state.requested_rate != audio_state.active_rate ||
                        !audio_state.queue.empty();
             });
 
@@ -115,54 +128,19 @@ void audio_worker() {
                 const bool should_drain = audio_state.playing;
                 lock.unlock();
                 if (handle > 0 && should_drain) {
-                    const int32_t result = sceAudioOutOutput(handle, nullptr);
-                    if (result < 0) {
-                        std::fprintf(stderr, "[PS4] AudioOut drain failed: 0x%08x\n",
-                                     static_cast<uint32_t>(result));
-                    }
+                    (void)sceAudioOutOutput(handle, nullptr);
                 }
                 return;
             }
 
             handle = audio_state.handle;
-            requested_rate = audio_state.requested_rate;
-            reconfigure = requested_rate != audio_state.active_rate;
-            if (!reconfigure) {
-                block = std::move(audio_state.queue.front());
-                audio_state.queue.pop_front();
-                audio_state.changed.notify_all();
-            }
+            block = std::move(audio_state.queue.front());
+            audio_state.queue.pop_front();
+            audio_state.changed.notify_all();
         }
 
-        if (reconfigure) {
-            if (handle > 0) {
-                const int32_t drain_result = sceAudioOutOutput(handle, nullptr);
-                if (drain_result < 0) {
-                    std::fprintf(stderr, "[PS4] AudioOut drain before rate change failed: 0x%08x\n",
-                                 static_cast<uint32_t>(drain_result));
-                }
-                const int32_t close_result = sceAudioOutClose(handle);
-                if (close_result != 0) {
-                    std::fprintf(stderr, "[PS4] sceAudioOutClose failed: 0x%08x\n",
-                                 static_cast<uint32_t>(close_result));
-                }
-            }
-
-            const int32_t new_handle = open_audio(requested_rate);
-            {
-                std::lock_guard lock{audio_state.mutex};
-                audio_state.handle = new_handle;
-                audio_state.active_rate = requested_rate;
-                audio_state.playing = false;
-                if (new_handle <= 0) {
-                    audio_state.failed = true;
-                    audio_state.running = false;
-                }
-                audio_state.changed.notify_all();
-            }
-            continue;
-        }
-
+        // Wait for the previous output block to finish (null output = completion
+        // wait) so the port is never asked to output while busy.
         bool wait_for_previous = false;
         {
             std::lock_guard lock{audio_state.mutex};
@@ -171,8 +149,7 @@ void audio_worker() {
         if (wait_for_previous) {
             const int32_t result = sceAudioOutOutput(handle, nullptr);
             if (result < 0) {
-                std::fprintf(stderr, "[PS4] AudioOut completion wait failed: 0x%08x\n",
-                             static_cast<uint32_t>(result));
+                psr_trace_now("[aud] completion-wait failed: 0x%08X", (unsigned)result);
                 std::lock_guard lock{audio_state.mutex};
                 audio_state.failed = true;
                 audio_state.running = false;
@@ -184,39 +161,39 @@ void audio_worker() {
 
         {
             std::lock_guard lock{audio_state.mutex};
-            if (audio_state.stopping || audio_state.failed ||
-                audio_state.requested_rate != audio_state.active_rate) {
+            if (audio_state.stopping || audio_state.failed) {
                 audio_state.playing = false;
                 continue;
             }
             audio_state.playing = true;
-            audio_state.playing_rate = audio_state.active_rate;
             audio_state.playing_since = std::chrono::steady_clock::now();
         }
 
         const int32_t result = sceAudioOutOutput(handle, block.data());
         if (!__atomic_exchange_n(&aud_trace_first_out, 1, __ATOMIC_RELAXED)) {
             psr_trace_now("[aud] first sceAudioOutOutput rc=%d (handle=%d rate=%u)",
-                          (int)result, (int)handle, (unsigned)audio_state.active_rate);
+                          (int)result, (int)handle, (unsigned)kOutputRate);
         }
         const uint64_t outs = __atomic_add_fetch(&aud_trace_outs, 1, __ATOMIC_RELAXED);
         if ((outs & 63) == 0) {
             size_t qsize = 0;
+            uint32_t in_rate = 0;
             {
                 std::lock_guard lock{audio_state.mutex};
                 qsize = audio_state.queue.size();
+                in_rate = audio_state.input_rate;
             }
             if (qsize == 0) {
                 __atomic_add_fetch(&aud_trace_empty_submits, 1, __ATOMIC_RELAXED);
             }
-            psr_trace_now("[aud] out rc=%d q=%u outs=%llu empty_submits=%llu",
+            psr_trace_now("[aud] out rc=%d q=%u outs=%llu in_rate=%u empty_submits=%llu",
                           (int)result, (unsigned)qsize, (unsigned long long)outs,
+                          (unsigned)in_rate,
                           (unsigned long long)__atomic_load_n(&aud_trace_empty_submits,
                                                               __ATOMIC_RELAXED));
         }
         if (result < 0) {
-            std::fprintf(stderr, "[PS4] sceAudioOutOutput failed: 0x%08x\n",
-                         static_cast<uint32_t>(result));
+            psr_trace_now("[aud] sceAudioOutOutput failed: 0x%08X", (unsigned)result);
             std::lock_guard lock{audio_state.mutex};
             audio_state.failed = true;
             audio_state.running = false;
@@ -228,35 +205,34 @@ void audio_worker() {
 
 void set_frequency(uint32_t sample_rate) {
     if (sample_rate == 0) {
-        std::fprintf(stderr, "[PS4] refusing zero AudioOut sample rate\n");
         return;
     }
 
     std::lock_guard setup_lock{audio_setup_mutex};
     std::unique_lock lock{audio_state.mutex};
     if (audio_state.stopping) {
-        std::fprintf(stderr, "[PS4] AudioOut frequency changed after shutdown\n");
         return;
     }
 
     if (audio_state.running) {
-        if (sample_rate == audio_state.requested_rate) {
-            return;
+        // Rate change: only the resampler changes; the 48 kHz port is untouched,
+        // so a guest switch 48000 -> 32000 can never fail (run #16: it did).
+        if (sample_rate != audio_state.input_rate) {
+            audio_state.input_rate = sample_rate;
+            audio_state.resample_in.clear();
+            audio_state.resample_pos = 0.0;
+            audio_state.queue.clear();
+            audio_state.partial_frames = 0;
+            audio_state.changed.notify_all();
         }
-        audio_state.requested_rate = sample_rate;
-        audio_state.queue.clear();
-        audio_state.partial_frames = 0;
-        audio_state.changed.notify_all();
         return;
     }
     if (audio_state.failed) {
-        std::fprintf(stderr, "[PS4] AudioOut is unavailable; cannot set sample rate %u\n",
-                     sample_rate);
         return;
     }
 
     lock.unlock();
-    const int32_t handle = open_audio(sample_rate);
+    const int32_t handle = open_audio(sample_rate);   // always opens at 48000
     lock.lock();
     if (handle <= 0) {
         audio_state.failed = true;
@@ -265,12 +241,14 @@ void set_frequency(uint32_t sample_rate) {
     }
 
     audio_state.handle = handle;
-    audio_state.active_rate = sample_rate;
-    audio_state.requested_rate = sample_rate;
+    audio_state.input_rate = sample_rate;
+    audio_state.resample_pos = 0.0;
+    audio_state.resample_in.clear();
     audio_state.running = true;
     if (!__atomic_exchange_n(&aud_trace_freq_logged, 1, __ATOMIC_RELAXED)) {
-        psr_trace_now("[aud] set_frequency rate=%u -> handle=%d worker starting",
-                      (unsigned)sample_rate, (int)handle);
+        psr_trace_now("[aud] set_frequency guest_rate=%u -> handle=%d out_rate=%u "
+                      "worker starting", (unsigned)sample_rate, (int)handle,
+                      (unsigned)kOutputRate);
     }
     try {
         audio_state.worker = std::thread{audio_worker};
@@ -279,42 +257,57 @@ void set_frequency(uint32_t sample_rate) {
         audio_state.failed = true;
         const int32_t close_result = sceAudioOutClose(handle);
         audio_state.handle = -1;
-        std::fprintf(stderr, "[PS4] could not start AudioOut worker: %s\n", error.what());
+        psr_trace_now("[aud] worker thread create failed: %s", error.what());
         if (close_result != 0) {
-            std::fprintf(stderr, "[PS4] sceAudioOutClose failed: 0x%08x\n",
-                         static_cast<uint32_t>(close_result));
+            psr_trace_now("[aud] sceAudioOutClose failed: 0x%08X",
+                          (unsigned)close_result);
         }
     }
 }
 
 void queue_samples(int16_t* samples, size_t sample_count) {
     if (samples == nullptr && sample_count != 0) {
-        std::fprintf(stderr, "[PS4] AudioOut received a null sample buffer\n");
         return;
     }
     if ((sample_count & 1u) != 0) {
-        std::fprintf(stderr, "[PS4] AudioOut received an odd stereo sample count\n");
         return;
     }
 
     std::unique_lock lock{audio_state.mutex};
     if (!audio_state.running || audio_state.failed || audio_state.stopping) {
         if (!__atomic_exchange_n(&aud_trace_first_fill, 2, __ATOMIC_RELAXED)) {
-            psr_trace_now("[aud] queue_samples DROPPED (running=%d failed=%d stopping=%d handle=%d)",
-                          (int)audio_state.running, (int)audio_state.failed,
-                          (int)audio_state.stopping, (int)audio_state.handle);
+            psr_trace_now("[aud] queue_samples DROPPED (running=%d failed=%d "
+                          "stopping=%d handle=%d)", (int)audio_state.running,
+                          (int)audio_state.failed, (int)audio_state.stopping,
+                          (int)audio_state.handle);
         }
         return;
     }
     if (__atomic_exchange_n(&aud_trace_first_fill, 1, __ATOMIC_RELAXED) == 0) {
-        psr_trace_now("[aud] first queue_samples count=%u handle=%d rate=%u (the guest AI is feeding us)",
-                      (unsigned)sample_count, (int)audio_state.handle,
-                      (unsigned)audio_state.active_rate);
+        psr_trace_now("[aud] first queue_samples count=%u in_rate=%u handle=%d "
+                      "(the guest AI is feeding us)", (unsigned)sample_count,
+                      (unsigned)audio_state.input_rate, (int)audio_state.handle);
     }
     __atomic_add_fetch(&aud_trace_fills, 1, __ATOMIC_RELAXED);
 
-    for (size_t sample = 0; sample < sample_count; sample += 2) {
-        if (audio_state.partial_frames == kFramesPerBlock) {
+    // Incoming frames are guest-rate. Convert to our L/R order and queue them.
+    for (size_t s = 0; s < sample_count; s += 2) {
+        int16_t tmp[2];
+        ultramodern::platform::ps4::reorder_n64_stereo_frame(samples + s, tmp);
+        audio_state.resample_in.push_back({tmp[0], tmp[1]});
+    }
+
+    const uint32_t in_rate = audio_state.input_rate != 0 ? audio_state.input_rate
+                                                         : kOutputRate;
+    const double ratio = static_cast<double>(in_rate) /
+                         static_cast<double>(kOutputRate);
+
+    // Resample guest frames -> 48 kHz output frames (linear interpolation),
+    // emitting into `partial` and flushing full 256-frame blocks.
+    while (audio_state.resample_in.size() >= 2 &&
+           static_cast<size_t>(audio_state.resample_pos) + 1 <
+               audio_state.resample_in.size()) {
+        if (audio_state.partial_frames == kOutputFramesPerBlock) {
             audio_state.changed.wait(lock, [] {
                 return audio_state.queue.size() < kMaxQueuedBlocks ||
                        audio_state.failed || audio_state.stopping;
@@ -327,13 +320,25 @@ void queue_samples(int16_t* samples, size_t sample_count) {
             audio_state.changed.notify_all();
         }
 
-        const size_t output_sample = audio_state.partial_frames * 2;
-        ultramodern::platform::ps4::reorder_n64_stereo_frame(
-            samples + sample, audio_state.partial.data() + output_sample);
+        const size_t i = static_cast<size_t>(audio_state.resample_pos);
+        const double t = audio_state.resample_pos - static_cast<double>(i);
+        const StereoFrame a = audio_state.resample_in[i];
+        const StereoFrame b = audio_state.resample_in[i + 1];
+        audio_state.partial[audio_state.partial_frames * 2 + 0] =
+            static_cast<int16_t>(std::lround(a.l * (1.0 - t) + b.l * t));
+        audio_state.partial[audio_state.partial_frames * 2 + 1] =
+            static_cast<int16_t>(std::lround(a.r * (1.0 - t) + b.r * t));
         ++audio_state.partial_frames;
+
+        audio_state.resample_pos += ratio;
+        while (audio_state.resample_pos >= 1.0 &&
+               audio_state.resample_in.size() > 1) {
+            audio_state.resample_in.pop_front();
+            audio_state.resample_pos -= 1.0;
+        }
     }
 
-    if (audio_state.partial_frames == kFramesPerBlock) {
+    if (audio_state.partial_frames == kOutputFramesPerBlock) {
         audio_state.changed.wait(lock, [] {
             return audio_state.queue.size() < kMaxQueuedBlocks ||
                    audio_state.failed || audio_state.stopping;
@@ -349,18 +354,30 @@ void queue_samples(int16_t* samples, size_t sample_count) {
 
 size_t get_frames_remaining() {
     std::lock_guard lock{audio_state.mutex};
-    size_t frames = audio_state.queue.size() * kFramesPerBlock + audio_state.partial_frames;
-    if (!audio_state.playing || audio_state.playing_rate == 0) {
-        return frames;
+    const size_t out_frames = audio_state.queue.size() * kOutputFramesPerBlock +
+                              audio_state.partial_frames;
+
+    // Frames still playing from the current block, at the 48 kHz output rate.
+    double out_playing = 0.0;
+    if (audio_state.playing) {
+        const auto elapsed = std::chrono::steady_clock::now() -
+                             audio_state.playing_since;
+        const double consumed = std::chrono::duration<double>(elapsed).count() *
+                                static_cast<double>(kOutputRate);
+        out_playing = consumed >= static_cast<double>(kOutputFramesPerBlock)
+            ? 0.0
+            : static_cast<double>(kOutputFramesPerBlock) - consumed;
     }
 
-    const auto elapsed = std::chrono::steady_clock::now() - audio_state.playing_since;
-    const double consumed = std::chrono::duration<double>(elapsed).count() *
-                           static_cast<double>(audio_state.playing_rate);
-    const size_t playing_frames = consumed >= static_cast<double>(kFramesPerBlock)
-        ? 0
-        : kFramesPerBlock - static_cast<size_t>(consumed);
-    return frames + playing_frames;
+    // Convert output (48 kHz) frames back to the guest's rate: the AI buffer the
+    // guest sizes is in guest-rate frames.
+    const uint32_t in_rate = audio_state.input_rate != 0 ? audio_state.input_rate
+                                                         : kOutputRate;
+    const double out_total = static_cast<double>(out_frames) + out_playing;
+    const double guest_frames =
+        out_total * static_cast<double>(in_rate) / static_cast<double>(kOutputRate) +
+        static_cast<double>(audio_state.resample_in.size());
+    return static_cast<size_t>(guest_frames);
 }
 
 void shutdown_audio() {
@@ -382,8 +399,7 @@ void shutdown_audio() {
     if (audio_state.handle > 0) {
         const int32_t result = sceAudioOutClose(audio_state.handle);
         if (result != 0) {
-            std::fprintf(stderr, "[PS4] sceAudioOutClose failed: 0x%08x\n",
-                         static_cast<uint32_t>(result));
+            psr_trace_now("[aud] sceAudioOutClose failed: 0x%08X", (unsigned)result);
         }
     }
     audio_state.handle = -1;
@@ -391,8 +407,10 @@ void shutdown_audio() {
     audio_state.playing = false;
     audio_state.queue.clear();
     audio_state.partial_frames = 0;
+    audio_state.resample_in.clear();
+    audio_state.resample_pos = 0.0;
 }
-}
+}  // namespace
 
 ultramodern::audio_callbacks_t ultramodern::platform::ps4::audio_callbacks() {
     return {

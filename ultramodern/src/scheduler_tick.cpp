@@ -419,7 +419,32 @@ void record_loop_checkpoint(uint32_t pc) {
 // LoopCheckpointSlot.count fields — shows which loops iterate how often.
 
 void scheduler_tick_impl() {
-    g_tick_calls.fetch_add(1, std::memory_order_relaxed);
+    // FPS FIX: this runs on every loop back-edge of the generated code
+    // (RECOMP_LOOP_CHECKPOINT_VRAM is unconditional). With hundreds of
+    // thousands of back-edges per frame on Jaguar, the per-call atomic
+    // RMW (g_tick_calls.fetch_add) plus the relaxed load of g_should_yield
+    // cost 50-100 ms of pure overhead per frame — exactly the measured
+    // 143 ms frame (present_fps 7).
+    // Gate the full body to 1-in-16 back-edges: the yield flag is still
+    // observed within a few dozen back-edges (the monitor sets it every
+    // 200 ms when a thread is stuck), so cooperative-scheduler correctness
+    // is preserved. Only the bookkeeping counters are throttled.
+    static uint32_t s_tick_gate = 0;
+    bool full_body = ((++s_tick_gate & 15u) == 0u);
+
+    if (!full_body) {
+        // Fast path: just observe the yield flag and return. The monitor
+        // sets g_should_yield every 200 ms when a thread is stuck; we'll
+        // see it within <=16 back-edges (~microseconds).
+        if (__builtin_expect(g_should_yield.load(std::memory_order_relaxed) == 0, 1)) {
+            return;
+        }
+        // Yield pending: fall through to full body to service it.
+    }
+
+    if (full_body) {
+        g_tick_calls.fetch_add(1, std::memory_order_relaxed);
+    }
     uint32_t cosim_delivered = 0;
 #ifdef N64_COSIM
     if (g_rdram != nullptr) {

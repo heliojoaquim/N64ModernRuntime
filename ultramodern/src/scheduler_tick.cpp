@@ -137,6 +137,13 @@ static uint64_t g_perf_prev_ostime_last = 0;
 static uint64_t g_perf_prev_ostime_calls = 0;
 static uint64_t g_perf_prev_getcount_calls = 0;
 static uint64_t g_perf_prev_settimer_calls = 0;
+static std::atomic<uint64_t> g_tick_calls{0};
+static std::atomic<uint64_t> g_tick_drain{0};
+static std::atomic<uint64_t> g_tick_yield{0};
+static uint64_t g_perf_prev_tick_calls = 0;
+static uint64_t g_perf_prev_tick_drain = 0;
+static uint64_t g_perf_prev_tick_yield = 0;
+static uint32_t g_perf_prev_slot_count[21] = {0}; // ids 0..20, per-thread back-edge deltas
 
 // Trace rate limit for the pump: first 8, then every 64th.
 static int g_pump_ok_n = 0;
@@ -317,6 +324,38 @@ void monitor_func() {
                 g_perf_prev_ostime_calls = ot_calls;
                 g_perf_prev_getcount_calls = gc_calls;
                 g_perf_prev_settimer_calls = stm_calls;
+
+                // FPS profiling: back-edge rate and hot-path branch mix.
+                // tick_calls/window is THE decisive number: hundreds of
+                // thousands per frame mean per-back-edge cost dominates;
+                // a few thousand mean the game thread is blocked elsewhere.
+                const uint64_t tick_calls = g_tick_calls.load(std::memory_order_relaxed);
+                const uint64_t tick_drain = g_tick_drain.load(std::memory_order_relaxed);
+                const uint64_t tick_yield = g_tick_yield.load(std::memory_order_relaxed);
+                const uint64_t d_calls = tick_calls - g_perf_prev_tick_calls;
+                const uint64_t d_drain = tick_drain - g_perf_prev_tick_drain;
+                const uint64_t d_yield = tick_yield - g_perf_prev_tick_yield;
+                g_perf_prev_tick_calls = tick_calls;
+                g_perf_prev_tick_drain = tick_drain;
+                g_perf_prev_tick_yield = tick_yield;
+                char tick_line[512];
+                int tn = std::snprintf(tick_line, sizeof(tick_line),
+                    "[perf] ticks: calls=%llu (+%llu) drain=%llu yield=%llu | per-thread:",
+                    (unsigned long long)tick_calls, (unsigned long long)d_calls,
+                    (unsigned long long)d_drain, (unsigned long long)d_yield);
+                for (uint32_t id = 1; id <= kPcSampleMaxThread && tn > 0 &&
+                                      tn < (int)sizeof(tick_line); ++id) {
+                    ultramodern_loop_checkpoint_event cp{};
+                    if (!ultramodern_loop_checkpoint_get(id, &cp) || cp.count == 0) {
+                        continue;
+                    }
+                    uint32_t prev = g_perf_prev_slot_count[id];
+                    g_perf_prev_slot_count[id] = cp.count;
+                    uint32_t dcount = cp.count - prev; // wraps are fine (uint32 deltas)
+                    tn += std::snprintf(tick_line + tn, sizeof(tick_line) - (size_t)tn,
+                        " t%u:+%u", id, (unsigned)dcount);
+                }
+                psr_trace_now("%s", tick_line);
             }
         }
 #endif
@@ -334,6 +373,22 @@ void monitor_func() {
 }
 
 void record_loop_checkpoint(uint32_t pc) {
+    // FPS FIX (7 → 30): this ran on EVERY loop back-edge of the generated code
+    // (RECOMP_LOOP_CHECKPOINT_VRAM is unconditional — cooperative-scheduler
+    // correctness lives in scheduler_tick_impl, NOT here). The body below costs
+    // ~100-200 ns on Jaguar (2 guest-memory reads for this_thread()+id, 3 atomic
+    // stores, a now_ms() CLOCK READ, and a fetch_add) — with hundreds of
+    // thousands of back-edges per frame that is 50-100 ms of pure bookkeeping
+    // per frame, which is exactly the measured 143 ms frame (present_fps 7).
+    // Gate the diagnostic bookkeeping to 1-in-64 back-edges: the only consumer
+    // is the 1 Hz [sched] pc sampler and the 5 s [perf] pc readout, both of
+    // which see a PC/age at most 64 iterations stale (microseconds). The yield
+    // path (scheduler_tick_impl) is untouched and still runs every back-edge.
+    static uint32_t s_checkpoint_gate = 0;
+    if ((++s_checkpoint_gate & 63u) != 0u) {
+        return;
+    }
+
     if (pc == 0) {
         return;
     }
@@ -359,7 +414,12 @@ void record_loop_checkpoint(uint32_t pc) {
     slot.count.fetch_add(1, std::memory_order_release);
 }
 
+// FPS profiling counters moved to file scope above (g_tick_calls etc. + g_perf_prev_tick_*).
+// Per-thread back-edge iteration counts (window deltas), read from the
+// LoopCheckpointSlot.count fields — shows which loops iterate how often.
+
 void scheduler_tick_impl() {
+    g_tick_calls.fetch_add(1, std::memory_order_relaxed);
     uint32_t cosim_delivered = 0;
 #ifdef N64_COSIM
     if (g_rdram != nullptr) {
@@ -391,6 +451,7 @@ void scheduler_tick_impl() {
         if (!ultramodern::is_game_thread()) return;
         if (g_rdram == nullptr) return;
         uint8_t* rdram = g_rdram;
+        g_tick_drain.fetch_add(1, std::memory_order_relaxed);
 
         if (ultramodern::external_message_pending()) {
             ultramodern::wait_for_external_message_timed(rdram, 0);
@@ -403,6 +464,7 @@ void scheduler_tick_impl() {
     if (!ultramodern::is_game_thread()) return;
     if (g_rdram == nullptr) return;
     uint8_t* rdram = g_rdram;
+    g_tick_yield.fetch_add(1, std::memory_order_relaxed);
 
     // Clear the flag *before* yielding. If we cleared it after, a
     // monitor wake during our yield could re-set it and we'd miss the

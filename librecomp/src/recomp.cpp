@@ -1251,7 +1251,24 @@ void recomp::start(
     //   0x3FC00000  kseg1 PIF (guest 0xBFC00000) — 4 KiB (one region).
     // Everything else stays reserved-but-unmapped (fail-closed).
     constexpr size_t kRdrAlignment = 0x200000;   // 2 MiB
-    constexpr int32_t kRdrMemoryType = 3;
+    // Physical memory type for the RDRAM window. The PS4 types are:
+    //   0 = SCE_KERNEL_WB_ONION   (write-back, cached, CPU-side)
+    //   2 = SCE_KERNEL_WB_GARLIC  (write-back, cached, GPU-visible)
+    //   3 = SCE_KERNEL_WC_GARLIC  (write-COMBINING: reads bypass the cache)
+    // The port inherited 3 from the Conker reference, where the window is
+    // filled and handed to the GPU. Here the recompiled game and RT64 read
+    // RDRAM constantly from the CPU (every guest load, every display-list
+    // command, the RDP TMEM emulation byte by byte), and an uncached read
+    // costs ~250 cycles. Overridable so the cached types can be A/B tested
+    // on device without a rebuild: PSR_RDRAM_MEMTYPE=0|2|3.
+    constexpr int32_t kRdrMemoryTypeDefault = 3;
+    int32_t kRdrMemoryType = kRdrMemoryTypeDefault;
+    if (const char *e = std::getenv("PSR_RDRAM_MEMTYPE")) {
+        const int32_t v = std::atoi(e);
+        if (v >= 0 && v <= 3) {
+            kRdrMemoryType = v;
+        }
+    }
     constexpr int32_t kRdrProtection = 0x33;     // CPU+GPU read/write
     constexpr int32_t kMapFixed = 0x10;          // SCE_KERNEL_MAP_FIXED
 

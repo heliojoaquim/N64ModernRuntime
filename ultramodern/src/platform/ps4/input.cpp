@@ -15,18 +15,38 @@ namespace {
 constexpr int kControllerCount = 4;
 constexpr int32_t kNoPadHandle = -1;
 
+// PS4 pad model (run #16): a player is ONE LOGGED-IN USER'S pad, not "port N
+// of the launching user". The old code opened port 0..3 for the SAME user and
+// on FW 13.50 the pad library answered port 1 with a second handle to the SAME
+// physical pad (boot trace: scePadOpen slot=0 rc=0x03980500, slot=1
+// rc=0x03990500, slots 2-3 = 0x809B0003 with one pad connected) - the game
+// then saw P2 perfectly mirroring P1. Conker-PS4's ps4_pad.cpp defines the
+// working model: scePadOpen(user, ORBIS_PAD_PORT_TYPE_STANDARD, 0, nullptr)
+// once per logged-in user, from sceUserServiceGetLoginUserIdList. A second
+// player joins by pressing PS on their pad and logging in, exactly like any
+// other local-multiplayer PS4 title.
+
 // Instrumentation (run #15: the game reports "controller not connected" and every
 // step of this path failed silently or through stderr only). All latches are
 // constant-initialized: no guard variables.
 int pad_trace_user_logged = 0;
+int pad_trace_users_logged = 0;
 int pad_trace_init_logged = 0;
 int pad_trace_open_done[kControllerCount] = {0};
 int pad_trace_read_done[kControllerCount] = {0};
 int pad_trace_conn_done[kControllerCount] = {0};
 int pad_trace_disc_done[kControllerCount] = {0};
+// Step 4: scePadClose fails with 0x80920003 on every frame for a slot the pad
+// library already invalidated; stderr printed ~13 lines/s. Keep a per-slot
+// counter and only print the first two plus every 256th failure.
+int pad_trace_close_fail[kControllerCount] = {0};
 
 struct PadSlot {
     int32_t handle = kNoPadHandle;
+    // The user this slot's handle belongs to (invalid while closed). Two slots
+    // must never hold handles for the same user: that is the ghost duplicate
+    // this file used to produce (P2 mirroring P1).
+    int32_t user_id = ORBIS_USER_SERVICE_USER_ID_INVALID;
     OrbisPadData data{};
     bool connected = false;
 };
@@ -48,6 +68,47 @@ void log_error_once(const char* operation, int32_t result) {
     pad_state.last_init_error = result;
     std::fprintf(stderr, "[PS4] %s failed: 0x%08x\n",
                  operation, static_cast<uint32_t>(result));
+}
+
+// The players' pads, in login order: each logged-in user contributes their
+// assigned pad (always port 0). Falls back to the launching user when the
+// login list is unavailable/empty, so the single-player path can never regress.
+// Returns how many users were written; entries are distinct by construction.
+int collect_pad_users_locked(int32_t out[kControllerCount]) {
+    int count = 0;
+    OrbisUserServiceLoginUserIdList users{};
+    if (sceUserServiceGetLoginUserIdList(&users) == 0) {
+        for (int i = 0; i < ORBIS_USER_SERVICE_MAX_LOGIN_USERS; ++i) {
+            const int32_t user = users.userId[i];
+            // -1 = empty entry, 0 = not a login user (Conker filters it too).
+            if (user == ORBIS_USER_SERVICE_USER_ID_INVALID || user == 0) {
+                continue;
+            }
+            bool duplicate = false;
+            for (int j = 0; j < count; ++j) {
+                if (out[j] == user) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (!duplicate) {
+                out[count++] = user;
+            }
+        }
+    }
+    if (count == 0 && pad_state.user_id != ORBIS_USER_SERVICE_USER_ID_INVALID &&
+        pad_state.user_id != 0) {
+        out[count++] = pad_state.user_id;
+    }
+    if (__atomic_exchange_n(&pad_trace_users_logged, 1, __ATOMIC_RELAXED) == 0) {
+        psr_trace_now("[pad] login users: n=%d u0=0x%08X u1=0x%08X u2=0x%08X u3=0x%08X",
+                      count,
+                      count > 0 ? (unsigned)out[0] : 0u,
+                      count > 1 ? (unsigned)out[1] : 0u,
+                      count > 2 ? (unsigned)out[2] : 0u,
+                      count > 3 ? (unsigned)out[3] : 0u);
+    }
+    return count;
 }
 
 bool initialize_pad_locked() {
@@ -89,11 +150,20 @@ void close_pad_locked(PadSlot& slot) {
     if (slot.handle != kNoPadHandle) {
         const int32_t result = scePadClose(slot.handle);
         if (result != 0) {
-            std::fprintf(stderr, "[PS4] scePadClose failed: 0x%08x\n",
-                         static_cast<uint32_t>(result));
+            const int index = static_cast<int>(&slot - pad_state.slots.data());
+            if (index >= 0 && index < kControllerCount) {
+                const int n = __atomic_fetch_add(&pad_trace_close_fail[index], 1,
+                                                 __ATOMIC_RELAXED);
+                if (n < 2 || (n & 255) == 0) {
+                    std::fprintf(stderr,
+                                 "[PS4] scePadClose failed: 0x%08x (slot=%d count=%d)\n",
+                                 static_cast<uint32_t>(result), index, n + 1);
+                }
+            }
         }
     }
     slot.handle = kNoPadHandle;
+    slot.user_id = ORBIS_USER_SERVICE_USER_ID_INVALID;
     slot.connected = false;
     slot.data = {};
 }
@@ -103,19 +173,51 @@ void refresh_pads_locked() {
         return;
     }
 
+    // One login-list walk per refresh (a syscall), only while some slot is
+    // still closed: it is what picks up a second pad the moment its user
+    // presses PS and logs in.
+    int32_t users[kControllerCount] = {
+        ORBIS_USER_SERVICE_USER_ID_INVALID, ORBIS_USER_SERVICE_USER_ID_INVALID,
+        ORBIS_USER_SERVICE_USER_ID_INVALID, ORBIS_USER_SERVICE_USER_ID_INVALID};
+    int user_count = 0;
+    for (int index = 0; index < kControllerCount; ++index) {
+        if (pad_state.slots[index].handle == kNoPadHandle) {
+            user_count = collect_pad_users_locked(users);
+            break;
+        }
+    }
+
     for (int index = 0; index < kControllerCount; ++index) {
         PadSlot& slot = pad_state.slots[index];
         if (slot.handle == kNoPadHandle) {
+            if (index >= user_count) {
+                continue;
+            }
+            // Never open a user another live slot already holds: the pad
+            // library grants a second handle for the same pad, which the game
+            // saw as a ghost P2 mirroring P1.
+            bool claimed = false;
+            for (int j = 0; j < kControllerCount; ++j) {
+                if (j != index && pad_state.slots[j].handle != kNoPadHandle &&
+                    pad_state.slots[j].user_id == users[index]) {
+                    claimed = true;
+                    break;
+                }
+            }
+            if (claimed) {
+                continue;
+            }
             slot.handle = scePadOpen(
-                pad_state.user_id, ORBIS_PAD_PORT_TYPE_STANDARD, index, nullptr);
+                users[index], ORBIS_PAD_PORT_TYPE_STANDARD, 0, nullptr);
             if (__atomic_exchange_n(&pad_trace_open_done[index], 1, __ATOMIC_RELAXED) == 0) {
-                psr_trace_now("[pad] scePadOpen slot=%d user=0x%08X rc=0x%08X",
-                              index, (unsigned)pad_state.user_id, (unsigned)slot.handle);
+                psr_trace_now("[pad] scePadOpen slot=%d user=0x%08X port=0 rc=0x%08X",
+                              index, (unsigned)users[index], (unsigned)slot.handle);
             }
             if (slot.handle < 0) {
                 slot.connected = false;
                 continue;
             }
+            slot.user_id = users[index];
         }
 
         OrbisPadData data{};

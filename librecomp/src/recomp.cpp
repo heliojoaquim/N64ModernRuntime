@@ -15,6 +15,7 @@
 #include "ultramodern/ultra_trace.hpp"
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <memory>
 #include <cmath>
 #include <unordered_map>
@@ -1169,6 +1170,62 @@ int ps4_rdram_commit(uint8_t* base, size_t offset, size_t size,
     }
     return 0;
 }
+
+// One-shot RDRAM bandwidth probe, run once after the boot regions are mapped.
+// The perf histogram already showed the RDP TMEM emulation costing ~1.4 us per
+// 8-byte word — only possible if every read of this window misses the cache.
+// This measures that directly so the memory-type choice (PSR_RDRAM_MEMTYPE)
+// can be judged from the boot log instead of inferred from frame rate:
+// cached reads land near 1 ns/byte, write-combining/uncached near 150+.
+volatile uint64_t g_rdram_bench_sink = 0;
+void ps4_rdram_bench(uint8_t* base, int32_t memory_type) {
+    if (base == nullptr) {
+        return;
+    }
+    constexpr size_t kBytes = 1u << 20;   // 1 MiB sweep
+    using clk = std::chrono::steady_clock;
+    auto ns_since = [](clk::time_point t0) {
+        return static_cast<double>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            clk::now() - t0).count());
+    };
+
+    uint64_t sum = 0;
+    uint64_t sum64 = 0;
+    uint8_t lastByte = 0;
+
+    // Byte-by-byte read: exactly the TMEM copy's access pattern.
+    auto t0 = clk::now();
+    for (size_t i = 0; i < kBytes; ++i) {
+        sum += base[i];
+    }
+    const double read_b_ns = ns_since(t0) / static_cast<double>(kBytes);
+
+    // 64-bit read.
+    t0 = clk::now();
+    const uint64_t* p64 = reinterpret_cast<const uint64_t*>(base);
+    for (size_t i = 0; i < (kBytes / 8); ++i) {
+        sum64 += p64[i];
+    }
+    const double read64_ns = ns_since(t0) / static_cast<double>(kBytes / 8);
+
+    // Byte-by-byte write: the guest store pattern.
+    t0 = clk::now();
+    for (size_t i = 0; i < kBytes; ++i) {
+        base[i] = static_cast<uint8_t>(i);
+    }
+    const double write_b_ns = ns_since(t0) / static_cast<double>(kBytes);
+    lastByte = base[kBytes - 1];
+
+    // Leave the guest window zeroed, as it was before the probe.
+    std::memset(base, 0, kBytes);
+
+    psr_trace_now("[rdram] bench type=0x%X read=%.2f ns/B read64=%.2f ns/W "
+                  "write=%.2f ns/B (cached ~1, uncached ~150+)",
+                  static_cast<uint32_t>(memory_type), read_b_ns, read64_ns,
+                  write_b_ns);
+    // Force the probe's loads to be materialized (no dead-code elimination).
+    g_rdram_bench_sink = sum + sum64 + lastByte;
+}
 }  // namespace
 #endif
 
@@ -1251,21 +1308,29 @@ void recomp::start(
     //   0x3FC00000  kseg1 PIF (guest 0xBFC00000) — 4 KiB (one region).
     // Everything else stays reserved-but-unmapped (fail-closed).
     constexpr size_t kRdrAlignment = 0x200000;   // 2 MiB
-    // Physical memory type for the RDRAM window. The PS4 types are:
-    //   0 = SCE_KERNEL_WB_ONION   (write-back, cached, CPU-side)
-    //   2 = SCE_KERNEL_WB_GARLIC  (write-back, cached, GPU-visible)
-    //   3 = SCE_KERNEL_WC_GARLIC  (write-COMBINING: reads bypass the cache)
-    // The port inherited 3 from the Conker reference, where the window is
-    // filled and handed to the GPU. Here the recompiled game and RT64 read
-    // RDRAM constantly from the CPU (every guest load, every display-list
-    // command, the RDP TMEM emulation byte by byte), and an uncached read
-    // costs ~250 cycles. Overridable so the cached types can be A/B tested
-    // on device without a rebuild: PSR_RDRAM_MEMTYPE=0|2|3.
-    constexpr int32_t kRdrMemoryTypeDefault = 3;
+    // Physical memory type for the RDRAM window. The values come straight
+    // from the SDK header (orbis/_types/kernel.h):
+    //   0x0  = ORBIS_KERNEL_WB_ONION   (write-back, CPU-cached, CPU-side pool)
+    //   0x3  = ORBIS_KERNEL_WC_GARLIC  (write-combining: CPU reads bypass cache)
+    //   0xA  = ORBIS_KERNEL_WB_GARLIC  (write-back, GPU-visible pool)
+    //
+    // The port inherited 0x3 from a GPU-surface reference, but this window is
+    // the emulated RDRAM: the recompiled game, the RT64 interpreter, the
+    // display-list parser and the RDP TMEM emulation read it constantly from
+    // the CPU. On write-combining memory every CPU read is uncached (~200+
+    // cycles), which is what made the TMEM copy and the interpreter so slow.
+    // The SDK's own direct-memory compat layer is explicit about it: "WB_ONION
+    // and CPU_RW ... this is CPU heap and the GPU has no business in it.
+    // Write-combined GARLIC would be correct for a surface and ruinous for a
+    // malloc arena, which is read back constantly." RDRAM is that arena.
+    //
+    // Default is WB_ONION; overridable on device without a rebuild:
+    // PSR_RDRAM_MEMTYPE=0x0|0x3|0xA.
+    constexpr int32_t kRdrMemoryTypeDefault = 0x0;   // ORBIS_KERNEL_WB_ONION
     int32_t kRdrMemoryType = kRdrMemoryTypeDefault;
     if (const char *e = std::getenv("PSR_RDRAM_MEMTYPE")) {
         const int32_t v = std::atoi(e);
-        if (v >= 0 && v <= 3) {
+        if (v >= 0 && v <= 0x10) {
             kRdrMemoryType = v;
         }
     }
@@ -1317,11 +1382,13 @@ void recomp::start(
             }
         }
         psr_trace_now("[rdram] reserved=%zu MiB committed_boot=%zu MiB "
-                      "(+%zu regions) (was 1024 MiB up front) base=%p",
+                      "(+%zu regions) (was 1024 MiB up front) base=%p type=0x%X",
                       static_cast<size_t>(mem_size) >> 20,
                       g_rdram_committed_total >> 20,
                       g_rdram_committed_regions,
-                      static_cast<void*>(rdram));
+                      static_cast<void*>(rdram),
+                      static_cast<uint32_t>(kRdrMemoryType));
+        ps4_rdram_bench(rdram, kRdrMemoryType);
     }
 #elif defined(_WIN32)
     rdram = reinterpret_cast<uint8_t*>(VirtualAlloc(nullptr, allocation_size, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS));

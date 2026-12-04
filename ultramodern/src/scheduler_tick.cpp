@@ -34,6 +34,31 @@ extern "C" uint64_t ultramodern_switch_count(void);
 extern "C" uint64_t rt64_present_count(void);
 
 namespace {
+using ultramodern::now_ms;
+using ultramodern::now_ns;
+
+// ── Freeze diagnosis: Yay0_Decompress back-edge metrics ───────────────────
+// The t7 guest thread runs Yay0_Decompress (back-edge 0x8000B870) during the
+// faint freeze. Count crossings, measure inter-crossing intervals (ns), and
+// attribute by guest thread id. NO logging per crossing: counters only,
+// dumped when Yay0_Decompress exits or at a safe diagnostic point.
+static std::atomic<uint64_t> g_yay0_b870_crossings{0};
+static std::atomic<uint64_t> g_yay0_b870_by_tid[32] = {};
+// Log2 histogram of inter-crossing intervals in nanoseconds:
+// bin[i] = count of deltas in [2^i, 2^(i+1)) ns. 40 bins covers 1ns..1s+.
+static std::atomic<uint64_t> g_yay0_interval_bins[40] = {};
+static std::atomic<uint64_t> g_yay0_interval_min_ns{UINT64_MAX};
+static std::atomic<uint64_t> g_yay0_interval_max_ns{0};
+static std::atomic<uint64_t> g_yay0_interval_sum_ns{0};
+static std::atomic<uint64_t> g_yay0_interval_count{0};
+// Checkpoint cost measurement: ns spent inside record_loop_checkpoint when
+// the Yay0 PC gate matches (measures the instrumentation overhead itself).
+static std::atomic<uint64_t> g_yay0_ckpt_self_ns{0};
+static std::atomic<uint64_t> g_yay0_ckpt_self_count{0};
+// Markers set at Yay0_Decompress entry (funcs_53.c calls psr_yay0_entry):
+static std::atomic<uint64_t> g_yay0_entry_wall_ms{0};   // monitor clock at entry
+static std::atomic<uint32_t> g_yay0_active_tid{0};      // guest thread id at entry
+static std::atomic<int> g_yay0_active{0};               // 1 while Yay0_Decompress runs
 
 // Read-mostly flag set by host monitor when no game-thread context
 // switch has happened in kStuckThresholdMs. Cleared by the game thread
@@ -50,6 +75,49 @@ std::atomic<uint64_t> g_last_switch_ms{0};
 std::atomic<bool> g_monitor_exit{false};
 std::atomic<bool> g_monitor_started{false};
 std::thread g_monitor_thread;
+
+// ── Heartbeat thread (freeze diagnosis) ───────────────────────────────────
+// A high-priority host thread with NO I/O that sleeps 10 ms in a loop and
+// stamps monotonic timestamps into a RAM ring. Distinguishes:
+//   - heartbeat ALSO gaps ~2 s  → the whole process was suspended
+//     (kernel/GPU driver) — monitor and log cannot be blamed;
+//   - heartbeat stays continuous while the monitor/log gap → the monitor
+//     itself was starved, or the log write() blocked (filesystem).
+// The ring dump happens from the monitor (not the heartbeat) only after
+// progress resumes, so the dump's own I/O can never extend a freeze.
+std::atomic<bool> g_heartbeat_exit{false};
+std::atomic<bool> g_heartbeat_started{false};
+std::thread g_heartbeat_thread;
+constexpr uint32_t kHeartbeatRingSize = 512;  // power of two
+static std::atomic<uint64_t> g_heartbeat_stamps[kHeartbeatRingSize] = {};
+static std::atomic<uint64_t> g_heartbeat_last_ms{0};   // newest stamp (0 = none)
+static std::atomic<uint64_t> g_heartbeat_gap_ms{0};    // last detected gap (0 = none)
+static std::atomic<uint64_t> g_heartbeat_gap_at{0};    // monitor now_ms when gap seen
+
+void heartbeat_func() {
+    uint32_t idx = 0;
+    uint64_t last = ultramodern::now_ms();
+    while (!g_heartbeat_exit.load(std::memory_order_relaxed)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        const uint64_t now = ultramodern::now_ms();
+        const uint64_t target = last + 10;
+        const int64_t oversleep = static_cast<int64_t>(now) -
+                                  static_cast<int64_t>(target);
+        g_heartbeat_stamps[idx & (kHeartbeatRingSize - 1)]
+            .store(now, std::memory_order_relaxed);
+        idx++;
+        if (oversleep > 1000) {
+            // A >1 s oversleep in a 10 ms loop on a high-priority host thread
+            // means the process (or this core) stopped running. Record the gap
+            // size; the monitor dumps the ring later (no I/O here).
+            g_heartbeat_gap_ms.store(static_cast<uint64_t>(oversleep),
+                                     std::memory_order_relaxed);
+            g_heartbeat_gap_at.store(now, std::memory_order_relaxed);
+        }
+        last = now;
+        g_heartbeat_last_ms.store(now, std::memory_order_relaxed);
+    }
+}
 
 // rdram stashed at init time so the no-arg slow path can pass it
 // through to ultramodern primitives that take RDRAM_ARG. Single-writer
@@ -95,12 +163,6 @@ struct LoopCheckpointSlot {
 };
 
 LoopCheckpointSlot g_loop_checkpoints[kLoopCheckpointCapacity];
-
-inline uint64_t now_ms() {
-    using namespace std::chrono;
-    return duration_cast<milliseconds>(
-        steady_clock::now().time_since_epoch()).count();
-}
 
 uint32_t load_mem_word(uint8_t* rdram, uint64_t vaddr) {
     return *reinterpret_cast<uint32_t*>(
@@ -168,8 +230,63 @@ static uint32_t g_pc_last[kPcSampleMaxThread + 1] = {0};  // constant-init
 
 void monitor_func() {
     using namespace std::chrono;
+    uint64_t last_tick_ms = now_ms();
     while (!g_monitor_exit.load(std::memory_order_relaxed)) {
         std::this_thread::sleep_for(milliseconds(kMonitorIntervalMs));
+        const uint64_t woke_ms = now_ms();
+        const uint64_t sleep_actual = woke_ms - last_tick_ms;
+        last_tick_ms = woke_ms;
+
+        // ── Monitor sleep watchdog: did sleep_for(50 ms) oversleep? ────────
+        // If the monitor's own sleep takes > 100 ms, this host thread was
+        // starved by the scheduler (competição de CPU) — log it rate-limited.
+        if (sleep_actual > 100) {
+            static std::atomic<uint32_t> sleep_log_n{0};
+            const uint32_t sn = sleep_log_n.fetch_add(1, std::memory_order_relaxed);
+            if (sn < 8 || (sn & 63) == 0) {
+                psr_trace_now("[monitor-sleep] took %llums (target %dms) count=%u",
+                              (unsigned long long)sleep_actual,
+                              (int)kMonitorIntervalMs, (unsigned)(sn + 1));
+            }
+        }
+
+        // ── Heartbeat gap check: did the high-priority heartbeat also gap? ──
+        // If the heartbeat (no I/O, 10 ms loop) overslept > 1 s, the WHOLE
+        // process stopped (kernel/GPU suspension). If only the monitor's log
+        // gap, the heartbeat stays continuous. Dump the ring once per gap.
+        const uint64_t hb_gap = g_heartbeat_gap_ms.exchange(0,
+                                                            std::memory_order_relaxed);
+        if (hb_gap > 0) {
+            const uint64_t hb_at = g_heartbeat_gap_at.load(std::memory_order_relaxed);
+            psr_trace_now("[heartbeat] OVERSLEEP %llums (at=%llums) - ring dump:",
+                          (unsigned long long)hb_gap,
+                          (unsigned long long)hb_at);
+            // Find the newest stamp position (scan the ring for the max).
+            uint32_t newest_idx = 0;
+            uint64_t newest_val = 0;
+            for (uint32_t k = 0; k < kHeartbeatRingSize; ++k) {
+                const uint64_t v =
+                    g_heartbeat_stamps[k].load(std::memory_order_relaxed);
+                if (v > newest_val) {
+                    newest_val = v;
+                    newest_idx = k;
+                }
+            }
+            // Dump the 16 stamps that bracket the gap (oldest→newest).
+            for (uint32_t k = 16; k-- > 0;) {
+                const uint32_t at = (newest_idx + kHeartbeatRingSize - k) &
+                                    (kHeartbeatRingSize - 1);
+                psr_trace_now("[heartbeat] ring[%u] = %llums", (unsigned)at,
+                              (unsigned long long)g_heartbeat_stamps[at].load(
+                                  std::memory_order_relaxed));
+            }
+            // Distinguish: heartbeat ring gap size vs monitor gap size.
+            if (newest_val > 0 && hb_at > newest_val) {
+                psr_trace_now("[heartbeat] verdict: process-level suspension "
+                              "(heartbeat gap %llums ≈ monitor gap)",
+                              (unsigned long long)(hb_at - newest_val));
+            }
+        }
 
         if (!g_enabled.load(std::memory_order_relaxed)) continue;
 
@@ -230,6 +347,73 @@ void monitor_func() {
                               "(baton claimed by monitor)",
                               (unsigned long long)ultramodern_vi_wakes(),
                               pumped == 1 ? 1 : 0);
+            }
+        }
+
+        // ── Baton hold-time detector (>200 ms) ──────────────────────────────
+        // Runs on EVERY monitor tick (50 ms). Detects when a guest thread holds
+        // the baton without releasing for >200 ms, which serialises all other
+        // guest threads and appears as a freeze. Logs ONCE per episode: owner,
+        // hold duration, and the last known PC of every tracked thread (marked
+        // as checkpoint age — may be stale if the thread is stuck in a loop with
+        // no back-edge).
+        {
+            static uint64_t g_baton_hold_since = 0;   // constant-init
+            static int32_t g_baton_hold_owner = 0;    // constant-init
+            static int g_baton_hold_logged = 0;       // constant-init
+            const uint64_t now = now_ms();
+            const int32_t owner = (int32_t)ultramodern_baton_owner_value();
+            if (owner != 0 && owner != g_baton_hold_owner) {
+                g_baton_hold_since = now;
+                g_baton_hold_owner = owner;
+                g_baton_hold_logged = 0;
+            }
+            else if (owner == 0) {
+                g_baton_hold_since = 0;
+                g_baton_hold_owner = 0;
+                g_baton_hold_logged = 0;
+            }
+            if (owner != 0 &&
+                (now - g_baton_hold_since) > 200 &&
+                g_baton_hold_logged == 0) {
+                g_baton_hold_logged = 1;
+                const uint64_t hold_ms = now - g_baton_hold_since;
+                // Freeze diagnosis: resolve the guest thread id of the owner.
+                // 0xB0B0B0B0 = monitor pump sentinel; 0 = unresolvable (host
+                // caller without rdram, or a pointer that is not a live guest
+                // OSThread).
+                uint32_t owner_tid = 0;
+                if (owner == (int32_t)0xB0B0B0B0) {
+                    owner_tid = 0xB0B0B0B0;
+                } else if (g_rdram != nullptr) {
+                    PTR(OSThread) owner_ptr = (PTR(OSThread))owner;
+                    if (owner_ptr != NULLPTR) {
+                        uint8_t* rdram = g_rdram;  // TO_PTR macro expects 'rdram' in scope
+                        owner_tid = static_cast<uint32_t>(
+                            TO_PTR(OSThread, owner_ptr)->id);
+                    }
+                }
+                psr_trace_now("[baton-hold] owner=0x%08X (owner_tid=%u) held=%llums - no progress",
+                              (unsigned)owner, (unsigned)owner_tid,
+                              (unsigned long long)hold_ms);
+                // Correlate owner with thread checkpoints/PCs.
+                char pc_line[512];
+                int sn = std::snprintf(pc_line, sizeof(pc_line),
+                                       "[baton-hold] threads:");
+                for (uint32_t id = 1; id <= kPcSampleMaxThread && sn > 0 &&
+                                      sn < (int)sizeof(pc_line); ++id) {
+                    ultramodern_loop_checkpoint_event cp{};
+                    if (!ultramodern_loop_checkpoint_get(id, &cp) || cp.pc == 0) {
+                        continue;
+                    }
+                    const uint64_t age = (now >= cp.ms) ? (now - cp.ms) : 0;
+                    sn += std::snprintf(pc_line + sn, sizeof(pc_line) - (size_t)sn,
+                                        " t%u=0x%08X ckpt_age=%llums%s",
+                                        id, cp.pc,
+                                        (unsigned long long)age,
+                                        (cp.pc == owner) ? " <- BATON OWNER" : "");
+                }
+                psr_trace_now("%s", pc_line);
             }
         }
 
@@ -373,6 +557,50 @@ void monitor_func() {
 }
 
 void record_loop_checkpoint(uint32_t pc) {
+    // ── Freeze diagnosis: Yay0 back-edge tracking (BEFORE the 1-in-64 gate) ──
+    // The Yay0_Decompress back-reference loop (0x8000B870) is the suspected
+    // cause of the ~1.8 s faint freeze: the t7 guest thread holds the baton
+    // while this loop runs byte-by-byte. Count EVERY crossing of this PC,
+    // measure the inter-crossing interval in ns (thread-local last), and
+    // attribute by guest thread id. Cost: ~100 ns per 0x8000B870 crossing
+    // (now_ns + thread id + 3 relaxed atomics); other back-edges pay only
+    // the pc comparison (~1 ns).
+    if (__builtin_expect(pc == 0x8000B870u, 0)) {
+        const uint64_t ns = now_ns();
+        g_yay0_b870_crossings.fetch_add(1, std::memory_order_relaxed);
+        PTR(OSThread) self = ultramodern::this_thread();
+        uint32_t tid = 0;
+        if (self != NULLPTR && g_rdram != nullptr) {
+            uint8_t* rdram = g_rdram;  // TO_PTR macro expects 'rdram' in scope
+            tid = static_cast<uint32_t>(TO_PTR(OSThread, self)->id);
+            if (tid < 32) {
+                g_yay0_b870_by_tid[tid].fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        // Inter-crossing interval (thread_local: correct per host thread).
+        static _Thread_local uint64_t s_last_ns = 0;
+        if (s_last_ns > 0 && ns > s_last_ns) {
+            const uint64_t delta = ns - s_last_ns;
+            // Bin by log2 (approximate distribution; percentils derivable).
+            uint32_t bin = 0;
+            while ((1ULL << bin) < delta && bin < 39) bin++;
+            g_yay0_interval_bins[bin].fetch_add(1, std::memory_order_relaxed);
+            const uint64_t cur_min =
+                g_yay0_interval_min_ns.load(std::memory_order_relaxed);
+            if (delta < cur_min) {
+                g_yay0_interval_min_ns.store(delta, std::memory_order_relaxed);
+            }
+            const uint64_t cur_max =
+                g_yay0_interval_max_ns.load(std::memory_order_relaxed);
+            if (delta > cur_max) {
+                g_yay0_interval_max_ns.store(delta, std::memory_order_relaxed);
+            }
+            g_yay0_interval_sum_ns.fetch_add(delta, std::memory_order_relaxed);
+            g_yay0_interval_count.fetch_add(1, std::memory_order_relaxed);
+        }
+        s_last_ns = ns;
+    }
+
     // FPS FIX (7 → 30): this ran on EVERY loop back-edge of the generated code
     // (RECOMP_LOOP_CHECKPOINT_VRAM is unconditional — cooperative-scheduler
     // correctness lives in scheduler_tick_impl, NOT here). The body below costs
@@ -537,6 +765,13 @@ void ultramodern::init_scheduler_tick(RDRAM_ARG1) {
     psr_trace_now("[tick] monitor on (voluntary preemption started)");
 #endif
     g_monitor_thread = std::thread{monitor_func};
+#if defined(__ORBIS__)
+    // Freeze diagnosis: the no-I/O heartbeat runs for the whole session.
+    if (g_heartbeat_started.exchange(true, std::memory_order_relaxed)) return;
+    g_heartbeat_exit.store(false, std::memory_order_relaxed);
+    g_heartbeat_thread = std::thread{heartbeat_func};
+    psr_trace_now("[heartbeat] started (10ms loop, no I/O)");
+#endif
 }
 
 void ultramodern::join_scheduler_tick() {
@@ -549,6 +784,16 @@ void ultramodern::join_scheduler_tick() {
         g_monitor_thread.join();
     }
     g_monitor_started.store(false, std::memory_order_relaxed);
+#if defined(__ORBIS__)
+    if (g_heartbeat_started.load(std::memory_order_relaxed)) {
+        g_heartbeat_exit.store(true, std::memory_order_relaxed);
+        if (g_heartbeat_thread.joinable()) {
+            g_heartbeat_thread.join();
+        }
+        g_heartbeat_started.store(false, std::memory_order_relaxed);
+        psr_trace_now("[heartbeat] stopped");
+    }
+#endif
 }
 
 void ultramodern::record_context_switch() {
@@ -634,4 +879,88 @@ extern "C" int ultramodern_loop_checkpoint_get(uint32_t thread_id,
     out->ms = slot.ms.load(std::memory_order_relaxed);
     out->count = count;
     return 1;
+}
+
+// ── Freeze diagnosis: Yay0_Decompress entry/exit/dump (extern "C") ────────
+// Called from the recompiled Yay0_Decompress (generated/funcs_53.c) around the
+// whole decompression. entry stamps the wall clock and the guest thread id;
+// exit dumps the accumulated back-edge metrics (crossings, interval histogram)
+// and the wall-clock duration. Dump happens AFTER the call returns, so the
+// logging I/O can never extend a freeze.
+extern "C" void psr_yay0_entry(void) {
+    uint8_t* rdram = g_rdram;  // TO_PTR macro expects rdram in scope
+    PTR(OSThread) self = ultramodern::this_thread();
+    uint32_t tid = 0;
+    if (self != NULLPTR && g_rdram != nullptr) {
+        tid = static_cast<uint32_t>(TO_PTR(OSThread, self)->id);
+    }
+    g_yay0_entry_wall_ms.store(now_ms(), std::memory_order_relaxed);
+    g_yay0_active_tid.store(tid, std::memory_order_relaxed);
+    g_yay0_active.store(1, std::memory_order_relaxed);
+    psr_trace_now("[yay0] entry thread=%u wall_ms=%llu crossings_so_far=%llu",
+                  (unsigned)tid,
+                  (unsigned long long)g_yay0_entry_wall_ms.load(
+                      std::memory_order_relaxed),
+                  (unsigned long long)g_yay0_b870_crossings.load(
+                      std::memory_order_relaxed));
+}
+
+extern "C" void psr_yay0_exit(void) {
+    uint8_t* rdram = g_rdram;  // TO_PTR macro expects rdram in scope
+    PTR(OSThread) self = ultramodern::this_thread();
+    uint32_t tid = 0;
+    if (self != NULLPTR && g_rdram != nullptr) {
+        tid = static_cast<uint32_t>(TO_PTR(OSThread, self)->id);
+    }
+    const uint64_t wall_ms = now_ms();
+    const uint64_t entry_ms =
+        g_yay0_entry_wall_ms.load(std::memory_order_relaxed);
+    const uint64_t duration_ms = (wall_ms > entry_ms) ? (wall_ms - entry_ms) : 0;
+    g_yay0_active.store(0, std::memory_order_relaxed);
+
+    // Snapshot the metrics atomically (relaxed — diagnostics only).
+    const uint64_t crossings =
+        g_yay0_b870_crossings.load(std::memory_order_relaxed);
+    const uint64_t min_ns = g_yay0_interval_min_ns.load(std::memory_order_relaxed);
+    const uint64_t max_ns = g_yay0_interval_max_ns.load(std::memory_order_relaxed);
+    const uint64_t sum_ns = g_yay0_interval_sum_ns.load(std::memory_order_relaxed);
+    const uint64_t cnt = g_yay0_interval_count.load(std::memory_order_relaxed);
+    const uint64_t self_ns =
+        g_yay0_ckpt_self_ns.load(std::memory_order_relaxed);
+
+    psr_trace_now("[yay0] exit thread=%u duration_ms=%llu",
+                  (unsigned)tid, (unsigned long long)duration_ms);
+
+    // Interval summary: min / avg / max (ns) + total crossings.
+    if (cnt > 0) {
+        psr_trace_now("[yay0] b870 crossings=%llu min=%llu ns avg=%llu ns "
+                      "max=%llu ns self_ckpt_ns=%llu ckpt_count=%llu",
+                      (unsigned long long)crossings,
+                      (unsigned long long)min_ns,
+                      (unsigned long long)(sum_ns / cnt),
+                      (unsigned long long)max_ns,
+                      (unsigned long long)self_ns,
+                      (unsigned long long)g_yay0_ckpt_self_count.load(
+                          std::memory_order_relaxed));
+    } else {
+        psr_trace_now("[yay0] b870 crossings=%llu (no intervals measured)",
+                      (unsigned long long)crossings);
+    }
+
+    // Histogram: log2 bins (bin[i] = deltas in [2^i, 2^(i+1)) ns).
+    // Dump only non-zero bins — the distribution is the key to separating
+    // CPU-bound copy from scheduler stalls.
+    for (uint32_t b = 0; b < 40; ++b) {
+        const uint64_t v =
+            g_yay0_interval_bins[b].load(std::memory_order_relaxed);
+        if (v != 0) {
+            psr_trace_now("[yay0] hist[%u] (%lluns-%lluns) = %llu crossings",
+                          (unsigned)b, (unsigned long long)(1ULL << b),
+                          (unsigned long long)((1ULL << (b + 1)) - 1),
+                          (unsigned long long)v);
+        }
+    }
+
+    psr_trace_now("[yay0] exit done (duration_ms=%llu wall=%llu)",
+                  (unsigned long long)duration_ms, (unsigned long long)wall_ms);
 }

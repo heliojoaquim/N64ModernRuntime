@@ -1,4 +1,6 @@
+#include <atomic>
 #include <cstdio>
+#include <cstdint>
 #include <thread>
 #include <cassert>
 #include <string>
@@ -24,6 +26,8 @@
 #ifdef _WIN32
 #include <Windows.h>
 #endif
+
+using ultramodern::now_ms;
 
 static ultramodern::threads::callbacks_t threads_callbacks;
 
@@ -103,6 +107,77 @@ static int32_t g_baton_owner = 0;   // guest OSThread pointer allowed to execute
 static int g_baton_violations = 0;
 static int g_handoff_false = 0;     // wait() returned false (any site)
 
+// ── Baton event buffer (read-only diagnostics) ─────────────────────────
+// Ring of baton acquire/release events with monotonic timestamps. Write-only,
+// lock-free, constant-initialized: no mutex, no sleep, no allocation on the hot
+// path. Used by the freeze detector to correlate baton holder with thread PCs.
+#define kBatonEventRing 256
+struct BatonEvent {
+    uint64_t ms;          // monotonic ms when event occurred
+    int32_t  owner;       // new owner after event (0 = free)
+    int32_t  prev_owner;  // previous owner (0 = free)
+    const char* site;     // claim site string ("release" for releases)
+    uint64_t duration_ms; // how long prev_owner held it (0 for acquire)
+};
+static BatonEvent g_baton_events[kBatonEventRing];
+static std::atomic<uint32_t> g_baton_event_idx{0};
+static std::atomic<uint32_t> g_baton_event_log_n{0}; // rate-limited log counter
+
+// Monotonic ms when the current owner acquired the baton. Set in baton_claim
+// on successful acquire; cleared to 0 on release.
+static std::atomic<uint64_t> g_baton_acquired_ms{0};
+
+// Freeze diagnosis: derive the guest thread id of a baton owner pointer.
+// Returns the OSThread->id for a live guest thread pointer; sentinel values
+// for the two non-guest owners; 0 = unknown (free, or rdram unavailable).
+// rdram comes from recomp_runtime_get_rdram() (ultra_trace.hpp) because the
+// TO_PTR mapping requires it and the baton helpers run without RDRAM_ARG.
+static uint32_t baton_ptr_guest_id(int32_t owner) {
+    if (owner == 0) {
+        return 0;  // free — no owner, no id
+    }
+    if (owner == (int32_t)0xB0B0B0B0) {
+        return 0xB0B0B0B0;  // monitor pump sentinel (kMonitorBatonToken)
+    }
+    uint8_t* rdram = recomp_runtime_get_rdram();
+    if (rdram == nullptr) {
+        return 0;  // runtime not initialized yet — cannot resolve
+    }
+    return (uint32_t)TO_PTR(OSThread, (PTR(OSThread))owner)->id;
+}
+
+// Record a baton event into the ring. Rate-limited to first 8, then every 64th.
+static void baton_event_record(int32_t prev_owner, int32_t new_owner,
+                               const char* site, uint64_t duration_ms) {
+    BatonEvent ev{};
+    ev.ms = now_ms();
+    ev.owner = new_owner;
+    ev.prev_owner = prev_owner;
+    ev.site = site;
+    ev.duration_ms = duration_ms;
+    uint32_t idx = g_baton_event_idx.fetch_add(1, std::memory_order_relaxed) & (kBatonEventRing - 1);
+    g_baton_events[idx] = ev;
+
+    const uint32_t n = g_baton_event_log_n.fetch_add(1, std::memory_order_relaxed);
+    if (n < 8 || (n & 63) == 0) {
+        const uint32_t owner_tid = baton_ptr_guest_id(new_owner);
+        const uint32_t prev_tid = baton_ptr_guest_id(prev_owner);
+        const PTR(OSThread) caller_ptr = ultramodern::this_thread();
+        uint32_t caller_tid = 0;  // 0 = host caller without guest context
+        if (caller_ptr != NULLPTR) {
+            uint8_t* rdram = recomp_runtime_get_rdram();
+            if (rdram != nullptr) {
+                caller_tid = (uint32_t)TO_PTR(OSThread, caller_ptr)->id;
+            }
+        }
+        psr_trace_now("[baton] ev owner=0x%08X(owner_tid=%u) prev=0x%08X(prev_tid=%u) "
+                      "site=%s dur=%llums caller_tid=%u",
+                      (unsigned)new_owner, (unsigned)owner_tid,
+                      (unsigned)prev_owner, (unsigned)prev_tid, site,
+                      (unsigned long long)duration_ms, (unsigned)caller_tid);
+    }
+}
+
 static int32_t baton_self() {
     // this_thread() is the thread_local guest pointer; no rdram needed.
     return (int32_t)ultramodern::this_thread();
@@ -118,6 +193,11 @@ static void baton_release_owned_by(int32_t owner) {
     int32_t expected = owner;
     (void)__atomic_compare_exchange_n(&g_baton_owner, &expected, 0, false,
                                       __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    const uint64_t now = now_ms();
+    const uint64_t acquired = g_baton_acquired_ms.load(std::memory_order_relaxed);
+    const uint64_t dur = (acquired != 0 && now >= acquired) ? (now - acquired) : 0;
+    g_baton_acquired_ms.store(0, std::memory_order_relaxed);
+    baton_event_record(owner, 0, "release", dur);
 }
 
 // Guest handoff: give up MY claim (the thread that is handing the CPU over).
@@ -151,6 +231,13 @@ static void baton_claim(const char* site) {
         int32_t expected = 0;
         if (__atomic_compare_exchange_n(&g_baton_owner, &expected, me, false,
                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            const uint64_t now = now_ms();
+            baton_event_record(expected, me, site,
+                               (g_baton_acquired_ms.load(std::memory_order_relaxed) != 0 &&
+                                now >= g_baton_acquired_ms.load(std::memory_order_relaxed))
+                                   ? (now - g_baton_acquired_ms.load(std::memory_order_relaxed))
+                                   : 0);
+            g_baton_acquired_ms.store(now, std::memory_order_relaxed);
             return;  // acquired
         }
         if (expected == me) {

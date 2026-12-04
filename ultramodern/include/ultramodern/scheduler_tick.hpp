@@ -35,9 +35,30 @@
 #ifndef ULTRAMODERN_SCHEDULER_TICK_HPP
 #define ULTRAMODERN_SCHEDULER_TICK_HPP
 
+#include <chrono>
 #include "ultramodern/ultra64.h"
 
 namespace ultramodern {
+
+// Monotonic milliseconds since steady_clock epoch. Cheap (RDTSC on Orbis).
+// Defined inline in the header so both scheduler_tick.cpp and threads.cpp can
+// use it without a cross-TU symbol dependency.
+inline uint64_t now_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(
+               steady_clock::now().time_since_epoch())
+        .count();
+}
+
+// Monotonic nanoseconds — for sub-millisecond interval measurement in the
+// freeze diagnosis (Yay0 back-edge crossings are microseconds apart).
+inline uint64_t now_ns() {
+    using namespace std::chrono;
+    return duration_cast<nanoseconds>(
+               steady_clock::now().time_since_epoch())
+        .count();
+}
+
 
 // Start the host monitor thread. Must be called after rdram is set up
 // (i.e., after preinit's other initializers). Safe to skip entirely

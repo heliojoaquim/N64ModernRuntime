@@ -947,19 +947,20 @@ extern "C" void psr_yay0_exit(void) {
                       (unsigned long long)crossings);
     }
 
-    // Histogram: log2 bins (bin[i] = deltas in [2^i, 2^(i+1)) ns).
-    // Dump only non-zero bins — the distribution is the key to separating
-    // CPU-bound copy from scheduler stalls.
-    for (uint32_t b = 0; b < 40; ++b) {
+    // Histogram: log2 bins — compact single line (non-zero bins only).
+    char hist_buf[512];
+    int hn = std::snprintf(hist_buf, sizeof(hist_buf), "[yay0] hist:");
+    for (uint32_t b = 0; b < 40 && hn > 0 &&
+                          hn < (int)sizeof(hist_buf) - 24; ++b) {
         const uint64_t v =
             g_yay0_interval_bins[b].load(std::memory_order_relaxed);
         if (v != 0) {
-            psr_trace_now("[yay0] hist[%u] (%lluns-%lluns) = %llu crossings",
-                          (unsigned)b, (unsigned long long)(1ULL << b),
-                          (unsigned long long)((1ULL << (b + 1)) - 1),
-                          (unsigned long long)v);
+            hn += std::snprintf(hist_buf + hn, sizeof(hist_buf) - (size_t)hn,
+                                " [%u]=%llu", (unsigned)b,
+                                (unsigned long long)v);
         }
     }
+    psr_trace_now("%s", hist_buf);
 
     psr_trace_now("[yay0] exit done (duration_ms=%llu wall=%llu)",
                   (unsigned long long)duration_ms, (unsigned long long)wall_ms);

@@ -4319,6 +4319,15 @@ extern "C" void recomp_dynjit_invalidate(uint32_t addr, uint32_t size) {
 extern "C" void recomp_dynjit_invalidate(uint32_t, uint32_t) {}
 #endif
 
+// ── 3F-A (freeze forensics): holder-side self-dump hooks ────────────────────
+// See the note in mips_interp.cpp. The trampoline records every unresolved
+// dispatch miss that occurs while the calling thread already holds the baton
+// >200 ms (atomic stores only — no I/O, no locks); the scheduler monitor's
+// [hold-deep] dump reports them.
+extern "C" uint64_t ultramodern_baton_current_hold_ms(void);
+extern "C" void ultramodern_note_hold_miss(uint32_t addr, uint32_t ra,
+                                           uint32_t tid, uint64_t hold_ms);
+
 static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
     // Captured before the self-heal/interp tiers can rewrite registers: this is
     // the return address of the recompiled caller that reached the bad pointer,
@@ -4326,6 +4335,27 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
     const uint32_t entry_ra        = (uint32_t)ctx->r31;
     const uint32_t entry_miss      = (uint32_t)g_last_lookup_miss_addr;
     const uint32_t entry_self_heal = (uint32_t)g_self_heal_addr;
+#if defined(__ORBIS__)
+    // ── 3F-A (freeze forensics): record the miss DURING a baton hold ─────────
+    // A tier-chain run (self-heal/interp) entered while the calling thread has
+    // held the baton >200 ms executes with ZERO scheduler checkpoints — the
+    // freeze trigger candidate (reference episode: t7 held ~1831 ms). This is
+    // SELF-inspection: the holder snapshots its own registers (ctx is ours)
+    // into atomics — no I/O here, no locks, no cross-thread ctx access. The
+    // scheduler monitor's [hold-deep] dump reports the values.
+    {
+        const uint64_t hold_ms = ultramodern_baton_current_hold_ms();
+        if (hold_ms > 200) {
+            PTR(OSThread) self_th = ultramodern::this_thread();
+            const uint32_t hold_tid =
+                (self_th != NULLPTR)
+                    ? static_cast<uint32_t>(TO_PTR(OSThread, self_th)->id)
+                    : 0;
+            ultramodern_note_hold_miss(entry_miss, entry_ra, hold_tid,
+                                       hold_ms);
+        }
+    }
+#endif
 #if defined(__ORBIS__)
     // ── DynJIT FIRST (before the self-heal hot cache) ────────────────────────
     // The self-heal cache (below) bypasses the entire trampoline on a hit, so

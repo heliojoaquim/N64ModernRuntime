@@ -19,6 +19,10 @@
 #include "ultramodern/ps4_trace.hpp"
 
 extern "C" uint32_t recomp_rsp_consume_preempt_skip_budget(void);
+// 3F-A (freeze forensics): total interpreted instructions (mips_interp.cpp).
+// The interpreter runs under the held baton with zero scheduler checkpoints —
+// its instruction delta in a [perf] window quantifies uncheckpointed work.
+extern "C" uint64_t recomp_interp_insn_total(void);
 #ifdef N64_COSIM
 extern "C" void ultramodern_cosim_check_vi_quiescence(uint8_t* rdram);
 extern "C" uint32_t ultramodern_cosim_deliver_due_rcp_events(uint8_t* rdram);
@@ -65,6 +69,25 @@ static std::atomic<int> g_yay0_active{0};               // 1 while Yay0_Decompre
 // when it services the yield. Hot path is one relaxed atomic load per
 // recompiled function entry.
 std::atomic<uint8_t> g_should_yield{0};
+
+// ── 3F-A (freeze forensics): last dispatch miss DURING a baton hold ────────
+// Written by the lookup-miss trampoline (librecomp/src/overlays.cpp) at miss
+// entry when the calling thread's hold already exceeds 200 ms. A tier-chain
+// run (self-heal/interp) started under a held baton crosses ZERO scheduler
+// checkpoints — the freeze trigger candidate. Atomic stores only on the
+// holder side (no I/O there); the monitor's >600 ms hold dump reports them.
+std::atomic<uint32_t> g_hold_miss_addr{0};
+std::atomic<uint32_t> g_hold_miss_ra{0};
+std::atomic<uint32_t> g_hold_miss_tid{0};
+std::atomic<uint64_t> g_hold_miss_ms{0};
+
+extern "C" void ultramodern_note_hold_miss(uint32_t addr, uint32_t ra,
+                                           uint32_t tid, uint64_t hold_ms) {
+    g_hold_miss_addr.store(addr, std::memory_order_relaxed);
+    g_hold_miss_ra.store(ra, std::memory_order_relaxed);
+    g_hold_miss_tid.store(tid, std::memory_order_relaxed);
+    g_hold_miss_ms.store(hold_ms, std::memory_order_relaxed);
+}
 
 // Wallclock (steady_clock) milliseconds of the most recent context
 // switch into a game thread. Stamped at wait_for_resumed return.
@@ -205,6 +228,7 @@ static std::atomic<uint64_t> g_tick_yield{0};
 static uint64_t g_perf_prev_tick_calls = 0;
 static uint64_t g_perf_prev_tick_drain = 0;
 static uint64_t g_perf_prev_tick_yield = 0;
+static uint64_t g_perf_prev_interp_insn = 0; // 3F-A: interp counter snapshot
 static uint32_t g_perf_prev_slot_count[21] = {0}; // ids 0..20, per-thread back-edge deltas
 
 // Trace rate limit for the pump: first 8, then every 64th.
@@ -361,17 +385,20 @@ void monitor_func() {
             static uint64_t g_baton_hold_since = 0;   // constant-init
             static int32_t g_baton_hold_owner = 0;    // constant-init
             static int g_baton_hold_logged = 0;       // constant-init
+            static int g_baton_hold_deep_logged = 0;  // 3F-A: >600 ms dump flag
             const uint64_t now = now_ms();
             const int32_t owner = (int32_t)ultramodern_baton_owner_value();
             if (owner != 0 && owner != g_baton_hold_owner) {
                 g_baton_hold_since = now;
                 g_baton_hold_owner = owner;
                 g_baton_hold_logged = 0;
+                g_baton_hold_deep_logged = 0;
             }
             else if (owner == 0) {
                 g_baton_hold_since = 0;
                 g_baton_hold_owner = 0;
                 g_baton_hold_logged = 0;
+                g_baton_hold_deep_logged = 0;
             }
             if (owner != 0 &&
                 (now - g_baton_hold_since) > 200 &&
@@ -414,6 +441,72 @@ void monitor_func() {
                                         (cp.pc == owner) ? " <- BATON OWNER" : "");
                 }
                 psr_trace_now("%s", pc_line);
+            }
+
+            // ── 3F-A: deep dump once per episode at >600 ms ─────────────────
+            // The reference faint freeze held the baton for ~1831 ms with ZERO
+            // back-edge crossings — the >200 ms log alone cannot distinguish
+            // "watchdog unserviced" from "holder ran uncheckpointed code".
+            // Everything read here is monitor-safe: baton atomics, checkpoint
+            // slots (atomics), OSThread fields that are written only at thread
+            // creation / priority changes (benign diagnostic read, atomic
+            // loads), and the external-message count the monitor already reads
+            // for the pump. The holder's live recomp_context is NOT readable
+            // from here (host-stack local in run_thread_function, unpublished,
+            // written by the live thread) — mid-hold register capture happens
+            // in the holder's own self-inspection hooks ([hold-miss] /
+            // [hold-interp]), whose last sighting is reported below.
+            if (owner != 0 &&
+                (now - g_baton_hold_since) > 600 &&
+                g_baton_hold_deep_logged == 0) {
+                g_baton_hold_deep_logged = 1;
+                const uint64_t hold_ms = now - g_baton_hold_since;
+                uint32_t deep_tid = 0;
+                int32_t deep_pri = -1;
+                uint32_t deep_state = 0xFFFF;
+                if (owner != (int32_t)0xB0B0B0B0 && g_rdram != nullptr) {
+                    PTR(OSThread) owner_ptr = (PTR(OSThread))owner;
+                    if (owner_ptr != NULLPTR) {
+                        uint8_t* rdram = g_rdram;  // TO_PTR macro expects 'rdram' in scope
+                        OSThread* t = TO_PTR(OSThread, owner_ptr);
+                        deep_tid = static_cast<uint32_t>(t->id);
+                        deep_pri = static_cast<int32_t>(
+                            __atomic_load_n(&t->priority, __ATOMIC_RELAXED));
+                        deep_state = static_cast<uint32_t>(
+                            __atomic_load_n(&t->state, __ATOMIC_RELAXED));
+                    }
+                }
+                ultramodern_loop_checkpoint_event ocp{};
+                uint32_t ocp_pc = 0;
+                uint64_t ocp_age = 0;
+                if (deep_tid != 0 &&
+                    ultramodern_loop_checkpoint_get(deep_tid, &ocp)) {
+                    ocp_pc = ocp.pc;
+                    ocp_age = (now >= ocp.ms) ? (now - ocp.ms) : 0;
+                }
+                const int ext_pending = ultramodern::external_message_pending();
+                const uint32_t hm_addr =
+                    g_hold_miss_addr.load(std::memory_order_relaxed);
+                const uint32_t hm_ra =
+                    g_hold_miss_ra.load(std::memory_order_relaxed);
+                const uint32_t hm_tid =
+                    g_hold_miss_tid.load(std::memory_order_relaxed);
+                const uint64_t hm_ms =
+                    g_hold_miss_ms.load(std::memory_order_relaxed);
+                psr_trace_now("[hold-deep] owner_tid=%u held=%llums pri=%d "
+                              "state=%u ckpt=%08x(age %llums) ext_pending=%d",
+                              (unsigned)deep_tid,
+                              (unsigned long long)hold_ms,
+                              (int)deep_pri, (unsigned)deep_state,
+                              (unsigned)ocp_pc,
+                              (unsigned long long)ocp_age,
+                              (int)ext_pending);
+                psr_trace_now("[hold-deep] last hold-miss: addr=%08x ra=%08x "
+                              "t%u at %llums into hold "
+                              "(empty addr=0: no miss during holds)",
+                              (unsigned)hm_addr, (unsigned)hm_ra,
+                              (unsigned)hm_tid,
+                              (unsigned long long)hm_ms);
             }
         }
 
@@ -522,11 +615,20 @@ void monitor_func() {
                 g_perf_prev_tick_calls = tick_calls;
                 g_perf_prev_tick_drain = tick_drain;
                 g_perf_prev_tick_yield = tick_yield;
+                // 3F-A: interpreted-instruction delta. A spike during a freeze
+                // window quantifies the interpreted workload directly (the
+                // interpreter runs under the held baton with zero checkpoints).
+                const uint64_t interp_now = recomp_interp_insn_total();
+                const uint64_t d_interp = interp_now - g_perf_prev_interp_insn;
+                g_perf_prev_interp_insn = interp_now;
                 char tick_line[512];
                 int tn = std::snprintf(tick_line, sizeof(tick_line),
-                    "[perf] ticks: calls=%llu (+%llu) drain=%llu yield=%llu | per-thread:",
+                    "[perf] ticks: calls=%llu (+%llu) drain=%llu yield=%llu "
+                    "interp=%llu (+%llu) | per-thread:",
                     (unsigned long long)tick_calls, (unsigned long long)d_calls,
-                    (unsigned long long)d_drain, (unsigned long long)d_yield);
+                    (unsigned long long)d_drain, (unsigned long long)d_yield,
+                    (unsigned long long)interp_now,
+                    (unsigned long long)d_interp);
                 for (uint32_t id = 1; id <= kPcSampleMaxThread && tn > 0 &&
                                       tn < (int)sizeof(tick_line); ++id) {
                     ultramodern_loop_checkpoint_event cp{};

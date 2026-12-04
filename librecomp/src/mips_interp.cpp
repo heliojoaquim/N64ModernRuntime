@@ -22,9 +22,37 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <atomic>
 
 #include "recomp.h"
 #include "ultramodern/ps4_trace.hpp"  // psr_trace_now: no-op off-target
+#include "ultramodern/ultramodern.hpp"
+
+// ── 3F-A (freeze forensics) ──────────────────────────────────────────────────
+// The interpreter is the ONLY execution mode that runs guest code with ZERO
+// scheduler checkpoints while the calling thread holds the baton (recompiled
+// code crosses RECOMP_LOOP_CHECKPOINT_VRAM on every backward branch; the
+// interpreter's dispatch loop crosses none). An interpreted stretch under a
+// held baton is therefore invisible to the watchdog flag — the structural gap
+// behind the ~1.8 s faint freeze (t7 held the baton 84068→85883 with zero
+// back-edges).
+//
+// Two probes, both SELF-inspection (the holder reads only its own state — no
+// cross-thread ctx access, no locks, no yields, no scheduling changes):
+//   1. g_interp_insn_total: per-instruction count (thread_local, flushed to
+//      the global every 4096). The [perf] window delta quantifies interpreted
+//      work directly — a spike during a freeze window is the smoking gun.
+//   2. The hold probe: every 4096 instructions, if this thread's baton hold
+//      exceeds 600 ms, dump pc/ra/sp/depth (authoritative: pc IS known here).
+//      Twice per hold episode, reset when the baton is observed free.
+std::atomic<uint64_t> g_interp_insn_total{0};
+
+extern "C" uint64_t recomp_interp_insn_total(void) {
+    return g_interp_insn_total.load(std::memory_order_relaxed);
+}
+
+// Holder-side accessor (threads.cpp): current baton hold in ms, 0 = free.
+extern "C" uint64_t ultramodern_baton_current_hold_ms(void);
 
 // Pure func_map lookup that returns nullptr on a miss (NOT the lookup-miss
 // trampoline) — see librecomp/src/overlays.cpp. The interpreter's native
@@ -289,6 +317,51 @@ bool interpret(uint8_t* rdram, recomp_context* ctx, uint32_t start_pc, int depth
     }
 
     for (;;) {
+        // ── 3F-A freeze forensics (see the block above) ──────────────────────
+        // Cheap per-instruction accounting; the hold probe fires at most twice
+        // per episode and only while THIS thread has held the baton >600 ms.
+        {
+            static thread_local uint64_t tl_insn = 0;
+            static thread_local uint32_t tl_probe = 0;
+            static std::atomic<uint32_t> s_hold_dumps{0};
+            if (++tl_insn >= 4096u) {
+                g_interp_insn_total.fetch_add(tl_insn,
+                                              std::memory_order_relaxed);
+                tl_insn = 0;
+            }
+            if ((++tl_probe & 4095u) == 0u) {
+                const uint64_t hold_ms = ultramodern_baton_current_hold_ms();
+                if (hold_ms == 0) {
+                    // Baton free: re-arm the per-episode dump budget.
+                    s_hold_dumps.store(2, std::memory_order_relaxed);
+                } else if (hold_ms > 600) {
+                    uint32_t left =
+                        s_hold_dumps.load(std::memory_order_relaxed);
+                    while (left > 0) {
+                        if (s_hold_dumps.compare_exchange_weak(
+                                left, left - 1,
+                                std::memory_order_relaxed,
+                                std::memory_order_relaxed)) {
+                            PTR(OSThread) self_th = ultramodern::this_thread();
+                            const uint32_t tid =
+                                (self_th != NULLPTR && rdram != nullptr)
+                                    ? static_cast<uint32_t>(
+                                          TO_PTR(OSThread, self_th)->id)
+                                    : 0;
+                            psr_trace_now(
+                                "[hold-interp] t%u pc=0x%08X ra=0x%08X "
+                                "sp=0x%08X depth=%d hold=%llums "
+                                "(interpreted code under held baton)",
+                                (unsigned)tid, (unsigned)pc,
+                                (unsigned)(uint32_t)ctx->r31,
+                                (unsigned)(uint32_t)ctx->r29, (int)depth,
+                                (unsigned long long)hold_ms);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         if ((pc & 3u) != 0) {  // a misaligned target is never valid code (garbage jump)
             std::fprintf(stderr, "[interp] misaligned/garbage target PC 0x%08X — bailing\n", pc);
             std::fflush(stderr);

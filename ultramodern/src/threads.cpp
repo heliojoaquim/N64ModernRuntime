@@ -293,6 +293,23 @@ extern "C" uint32_t ultramodern_baton_owner_value(void) {
     return (uint32_t)__atomic_load_n(&g_baton_owner, __ATOMIC_RELAXED);
 }
 
+// 3F-A (freeze forensics): current baton hold duration in ms, 0 = free.
+// Read-only diagnostic accessor for the holder-side self-dump hooks (the
+// lookup-miss trampoline and the interpreter loop). The holder reads this to
+// decide whether IT is the long-hold owner and should snapshot its own guest
+// registers — self-inspection, no cross-thread ctx access anywhere.
+extern "C" uint64_t ultramodern_baton_current_hold_ms(void) {
+    if (__atomic_load_n(&g_baton_owner, __ATOMIC_RELAXED) == 0) {
+        return 0;
+    }
+    const uint64_t acquired = g_baton_acquired_ms.load(std::memory_order_relaxed);
+    if (acquired == 0) {
+        return 0;
+    }
+    const uint64_t now = now_ms();
+    return (now > acquired) ? (now - acquired) : 0;
+}
+
 // T1: cumulative context switches, for the 5 s [perf] line (scheduler_tick).
 extern "C" uint64_t ultramodern_switch_count(void) {
     return (uint64_t)__atomic_load_n(&g_switch_count, __ATOMIC_RELAXED);

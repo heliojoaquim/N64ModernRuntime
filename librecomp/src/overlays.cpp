@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -65,6 +66,39 @@
 #include <sstream>
 #include <thread>
 #include <chrono>
+
+// ── 3F-A (freeze forensics): registration phase timers ──────────────────────
+// The fragment registration is the ONLY host-side path the game drives from
+// guest context that is invisible to the ultra_trace ring (text-hook entry at
+// Memmap_RelocateFragment, no os* wrapper). The reference faint freeze held
+// the baton ~1.8s AFTER osWritebackDCache of a freshly DMA'd pool fragment
+// with zero ring events — the registration is exactly in position. RAII
+// timers log any phase >100 ms via psr_trace_now; zero cost when fast.
+// Console stderr is dead (psr_stdio.log stays 0 bytes) — this file's many
+// fprintf(stderr) diagnostics never reach the operator; psr_trace_now does.
+#if defined(__ORBIS__) && __cplusplus >= 202002L
+namespace {
+struct RegPhaseTimer {
+    const char* name;
+    uint32_t id;
+    uint64_t t0;
+    RegPhaseTimer(const char* n, uint32_t i)
+        : name(n), id(i),
+          t0((uint64_t)std::chrono::steady_clock::now().time_since_epoch()
+                 .count()) {}
+    ~RegPhaseTimer() {
+        const uint64_t ns =
+            (uint64_t)std::chrono::steady_clock::now().time_since_epoch()
+                .count() - t0;
+        const uint64_t ms = ns / 1000000ull;
+        if (ms > 100) {
+            psr_trace_now("[reg-frag] phase %s id=%u dur=%llums", name,
+                          (unsigned)id, (unsigned long long)ms);
+        }
+    }
+};
+} // namespace
+#endif
 
 // B3 runtime-JIT tier dependencies. discover_function_bounds lives in
 // N64Recomp's private src/analysis.h (not on librecomp's include path) but
@@ -885,6 +919,9 @@ static bool try_install_trampoline(int32_t trampoline_runtime_addr, uint32_t lin
 // targets are now loaded. Called after every section load.
 static void retry_pending_trampolines() {
     FuncMapWriteLock _fml;
+#if defined(__ORBIS__)
+    RegPhaseTimer _retry("retry-pending", (uint32_t)pending_trampolines.size());
+#endif
     auto it = pending_trampolines.begin();
     while (it != pending_trampolines.end()) {
         if (try_install_trampoline(it->trampoline_runtime_addr, it->link_time_target)) {
@@ -930,6 +967,9 @@ static void probe_func_map_entry(const char* phase) {
 // is the section's loaded_ram_addr (where it lives in RAM right now).
 static void scan_fragment_section_trampolines(uint8_t* rdram, size_t section_index, int32_t runtime_base) {
     FuncMapWriteLock _fml;
+#if defined(__ORBIS__)
+    RegPhaseTimer _scan("scan", (uint32_t)section_index);
+#endif
     const SectionTableEntry& section = sections_info.code_sections[section_index];
 
     const char* probe_s = func_map_probe_env();
@@ -4345,7 +4385,11 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
     // scheduler monitor's [hold-deep] dump reports the values.
     {
         const uint64_t hold_ms = ultramodern_baton_current_hold_ms();
-        if (hold_ms > 200) {
+        if (hold_ms > 0) {
+            // 3F-A revision: record EVERY trampoline entry that happens under
+            // ANY hold — the freeze's FIRST dispatch (the one that starts the
+            // stall) happens at hold ≈ 13 ms, before the old 200 ms gate.
+            // Four relaxed stores per entry; entries are rare.
             PTR(OSThread) self_th = ultramodern::this_thread();
             const uint32_t hold_tid =
                 (self_th != NULLPTR)
@@ -5079,6 +5123,9 @@ static void unhandled_lookup_trampoline(uint8_t* rdram, recomp_context* ctx) {
 // scope; see the Memmap_RelocateFragment hooks in pret/pokestadium's
 // game.toml.
 extern "C" void recomp_register_runtime_fragment(uint8_t* rdram, uint32_t id, int32_t fragment_ptr) {
+#if defined(__ORBIS__)
+    RegPhaseTimer _total("total", id);
+#endif
     recomp::overlays::register_runtime_fragment(rdram, id, fragment_ptr);
 }
 

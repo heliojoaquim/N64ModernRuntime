@@ -16,6 +16,7 @@
 #include "ultramodern/ultra64.h"
 #include "ultramodern/ultramodern.hpp"
 #include "ultramodern/scheduler_tick.hpp"
+#include "ultramodern/ultra_trace.hpp"
 #include "ultramodern/ps4_trace.hpp"
 
 extern "C" uint32_t recomp_rsp_consume_preempt_skip_budget(void);
@@ -507,6 +508,76 @@ void monitor_func() {
                               (unsigned)hm_addr, (unsigned)hm_ra,
                               (unsigned)hm_tid,
                               (unsigned long long)hm_ms);
+
+                // ── 3F-A: libultra-call ring probe ──────────────────────────
+                // The ring (ultra_trace.cpp, 2048 slots on Orbis) records every
+                // os* wrapper entry + blocking returns with thread id and ring
+                // ms. Walk the hold window: (a) total ring events (liveness),
+                // (b) the holder's OWN events — an entry with no matching
+                // ".done", or a ".done" followed by total silence, is the
+                // host-side path the holder is sitting in (the reference
+                // freeze's holder made zero ticks of any kind for ~1.8 s).
+                // Ring ms is its own relative base; deltas vs. the newest
+                // event keep everything in one comparable frame.
+                {
+                    const uint64_t widx =
+                        recomp_ultra_trace_write_idx();
+                    uint64_t newest_ms = 0;
+                    for (uint64_t i = widx; i > 0; --i) {
+                        recomp_ultra_trace_event ev{};
+                        if (!recomp_ultra_trace_get(i - 1, &ev)) continue;
+                        newest_ms = ev.ms;
+                        break;
+                    }
+                    if (newest_ms != 0) {
+                        const uint64_t window_lo =
+                            (newest_ms > hold_ms + 200)
+                                ? (newest_ms - hold_ms - 200) : 0;
+                        uint32_t in_window = 0;
+                        uint32_t holder_in_window = 0;
+                        recomp_ultra_trace_event holder_evs[8];
+                        uint32_t holder_kept = 0;
+                        for (uint64_t i = widx; i > 0; --i) {
+                            recomp_ultra_trace_event ev{};
+                            if (!recomp_ultra_trace_get(i - 1, &ev)) continue;
+                            if (ev.ms < window_lo) break;
+                            in_window++;
+                            if (deep_tid != 0 &&
+                                ev.thread_id ==
+                                    (uint16_t)(deep_tid & 0xFFFFu)) {
+                                holder_in_window++;
+                                if (holder_kept < 8) {
+                                    holder_evs[holder_kept++] = ev;
+                                }
+                            }
+                        }
+                        psr_trace_now("[hold-deep] ring: in-window=%u "
+                                      "holder=%u newest_ring_ms=%llu "
+                                      "(window starts ~-%llums)",
+                                      (unsigned)in_window,
+                                      (unsigned)holder_in_window,
+                                      (unsigned long long)newest_ms,
+                                      (unsigned long long)(hold_ms + 200));
+                        // Holder's events, oldest -> newest, with delta to
+                        // the deep-dump moment (0 = now, in ring ms).
+                        const uint64_t dump_at = newest_ms;
+                        for (uint32_t k = holder_kept; k-- > 0;) {
+                            const recomp_ultra_trace_event& e =
+                                holder_evs[k];
+                            const uint64_t ago =
+                                (dump_at >= e.ms) ? (dump_at - e.ms) : 0;
+                            psr_trace_now(
+                                "[hold-deep] ring t%u -%llums %s pc=%08x "
+                                "a0=%08x a1=%08x",
+                                (unsigned)e.thread_id,
+                                (unsigned long long)ago, e.name,
+                                (unsigned)e.pc, (unsigned)e.a0,
+                                (unsigned)e.a1);
+                        }
+                    } else {
+                        psr_trace_now("[hold-deep] ring: empty");
+                    }
+                }
             }
         }
 

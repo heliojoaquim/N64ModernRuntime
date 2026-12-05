@@ -1546,24 +1546,53 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
                         "  hashed candidate mismatch is terminal; leaving fragment unregistered\n");
                 }
                 fflush(stderr);
+                // 3F-A fix: this live-fragment dump used to be written ONE BYTE
+                // AT A TIME right here — inside the guest frame, with the
+                // scheduler baton held, so no other guest thread could run. On
+                // the PS4 PFS that cost 1812 ms (id=0xEF / 49.952 bytes) and was
+                // the entire faint freeze: the ring showed t7 Inval/Writeback
+                // DCache then silence, [reg-frag] total=1812 ms, and every other
+                // thread sat in a 1814-1832 ms recv. The dump is a desktop
+                // diagnostic, so it is now opt-in (PSR_DUMP_HASH_MISS=1) and,
+                // when enabled, written with a single bulk fwrite from a
+                // staging buffer. Binding semantics are untouched: the same
+                // path below (J-trampoline fallback / size-fit /
+                // leave_unregistered) still decides the fragment's fate.
+                static int dump_hash_miss = -1;
+                int dump_on = __atomic_load_n(&dump_hash_miss, __ATOMIC_RELAXED);
+                if (dump_on < 0) {
+                    const char* e = std::getenv("PSR_DUMP_HASH_MISS");
+                    dump_on = (e != nullptr && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+                    __atomic_store_n(&dump_hash_miss, dump_on, __ATOMIC_RELAXED);
+                }
                 size_t dump_size = sections_info.code_sections[candidates.front()].size;
-                char path[128];
-                // Diagnostic dump written to the working directory (next to the
-                // exe for a packaged build) — never an absolute machine path.
-                snprintf(path, sizeof(path), "hash_miss_id_%X.bin", id);
-                FILE* f = fopen(path, "wb");
-                if (f) {
-                    if (paddr + dump_size <= (8u * 1024u * 1024u)) {
+                // Always leave a cheap trace line (psr_trace_now is one write,
+                // no file I/O on the guest thread) so a hash miss stays
+                // diagnosable with the dump disabled.
+                psr_trace_now("[reg-frag] hash-miss id=0x%X ptr=0x%08X live_hash=0x%016llX "
+                              "sizeInRam=0x%X cands=%zu hashed=%d dump=%s",
+                              id, (uint32_t)fragment_ptr,
+                              (unsigned long long)live_hash, frag_size_in_ram,
+                              candidates.size(), has_hashed_candidate ? 1 : 0,
+                              dump_on ? "on" : "off");
+                if (dump_on && dump_size != 0 &&
+                    paddr + dump_size <= (8u * 1024u * 1024u)) {
+                    char path[128];
+                    // Diagnostic dump written to the working directory (next to
+                    // the exe for a packaged build) — never an absolute machine
+                    // path.
+                    snprintf(path, sizeof(path), "hash_miss_id_%X.bin", id);
+                    FILE* f = fopen(path, "wb");
+                    if (f != nullptr) {
+                        std::vector<uint8_t> staging(dump_size);
                         for (size_t i = 0; i < dump_size; i++) {
-                            uint8_t b = rdram[(paddr + i) ^ 3];
-                            fwrite(&b, 1, 1, f);
+                            staging[i] = rdram[(paddr + i) ^ 3];
                         }
-                        fprintf(stderr,
-                            "[reg-frag] dumped %zu live bytes to %s for offline ID\n",
-                            dump_size, path);
-                        fflush(stderr);
+                        const size_t wrote = fwrite(staging.data(), 1, dump_size, f);
+                        fclose(f);
+                        psr_trace_now("[reg-frag] dumped %zu/%zu live bytes to %s",
+                                      wrote, dump_size, path);
                     }
-                    fclose(f);
                 }
                 // Issue #9: do NOT "pick first" — that is exactly how an oversized
                 // wrong variant got bound (size 0x32120 onto a 0x136F0 fragment).

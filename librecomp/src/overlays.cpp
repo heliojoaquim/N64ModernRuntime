@@ -76,7 +76,6 @@
 // timers log any phase >100 ms via psr_trace_now; zero cost when fast.
 // Console stderr is dead (psr_stdio.log stays 0 bytes) — this file's many
 // fprintf(stderr) diagnostics never reach the operator; psr_trace_now does.
-#if defined(__ORBIS__) && __cplusplus >= 202002L
 namespace {
 struct RegPhaseTimer {
     const char* name;
@@ -98,7 +97,6 @@ struct RegPhaseTimer {
     }
 };
 } // namespace
-#endif
 
 // B3 runtime-JIT tier dependencies. discover_function_bounds lives in
 // N64Recomp's private src/analysis.h (not on librecomp's include path) but
@@ -1224,9 +1222,41 @@ static void erase_fragment_slot_aliases(const SectionTableEntry& section,
 }
 
 void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, int32_t fragment_ptr) {
+    // Phase attribution: the wrapper's "total" timer includes this write-lock
+    // acquisition, which happens BEFORE every body timer below — if another
+    // host thread holds the shared side, the whole 1.8s could be here.
+    const auto _lock_t0 = std::chrono::steady_clock::now();
     FuncMapWriteLock _fml;
+    {
+        const uint64_t lock_ms = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - _lock_t0).count();
+        if (lock_ms > 100) {
+            psr_trace_now("[reg-frag] phase lock-wait id=%u dur=%llums",
+                          (unsigned)id, (unsigned long long)lock_ms);
+        }
+    }
     if (sections_info.code_sections == nullptr) return;
     if (fragment_ptr == 0) return;
+
+    // 3F-A phase attribution: each mark() reports the wall time elapsed since
+    // the previous mark, but ONLY when that segment exceeded 100 ms. Two clock
+    // reads when fast; the segment name pinpoints the culprit in one run. The
+    // reference faint freeze (id=0xEF, 1811 ms inside this function) is what
+    // this exists to attribute.
+    const auto _mk_now = []() -> uint64_t {
+        return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+    };
+    uint64_t _mk_prev = _mk_now();
+    auto mark = [&](const char* nm) {
+        const uint64_t t = _mk_now();
+        const uint64_t d = t - _mk_prev;
+        _mk_prev = t;
+        if (d > 100000ull) {
+            psr_trace_now("[reg-frag] phase %s id=%u dur=%llums", nm,
+                          (unsigned)id, (unsigned long long)(d / 1000ull));
+        }
+    };
 
     // Find candidate sections sharing this link-time vram bucket. With
     // pattern-synthesized sections, multiple sections can share a bucket.
@@ -1257,6 +1287,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
             candidates.push_back(i);
         }
     }
+    mark("cands");
 
     // Issue #9: the loaded fragment's true resident extent is its FRAGMENT-header
     // sizeInRam (+0x1C). A recompiled section can NEVER legitimately exceed it.
@@ -1406,6 +1437,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
     // relocated bytes (the correct model), which never crashes.
     auto leave_unregistered = [&]() {
         evict_prior_at_base((size_t)-1);
+        mark("leave-evict");
         if (frag_unreg_enabled()) {
             auto prev = s_frag_live_range.find(id);
             if (prev != s_frag_live_range.end() && prev->second.first != (uint32_t)fragment_ptr) {
@@ -1417,9 +1449,11 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
                 }
             }
         }
+        mark("leave-supersede");
         if (frag_size_in_ram != 0) {
             s_frag_live_range[id] = { (uint32_t)fragment_ptr, frag_size_in_ram };
         }
+        mark("leave-record");
     };
 
     size_t found_index = (size_t)-1;
@@ -1461,6 +1495,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
                 break;
             }
         }
+        mark("hash");
 
         if (found_index == (size_t)-1) {
             // Hash didn't match any candidate. Before falling back to
@@ -1509,6 +1544,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
                     }
                 }
             }
+            mark("rescue");
 
             if (found_index == (size_t)-1) {
                 // Still no match. Legacy non-content-addressed candidates
@@ -1520,44 +1556,64 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
                 for (size_t ci : candidates) {
                     if (sections_info.code_sections[ci].content_hash != 0) nonzero_hash++;
                 }
-                fprintf(stderr,
-                    "[reg-frag] no content-hash match for id=0x%X "
-                    "fragment_ptr=0x%08X live_hash=0x%016llX sizeInRam=0x%X "
-                    "(%zu candidates, %zu hashed) — deferring to size-fit / unregister\n",
-                    id, (uint32_t)fragment_ptr,
-                    (unsigned long long)live_hash, frag_size_in_ram,
-                    candidates.size(), nonzero_hash);
-                for (size_t ci : candidates) {
-                    const SectionTableEntry& sec = sections_info.code_sections[ci];
-                    fprintf(stderr,
-                        "  cand[%zu] ram_addr=0x%08X size=0x%X "
-                        "content_hash=0x%016llX synthetic=%d\n",
-                        ci, uint32_t(sec.ram_addr), sec.size,
-                        (unsigned long long)sec.content_hash,
-                        is_synthetic_addr(uint32_t(sec.ram_addr)) ? 1 : 0);
+                // 3F-B fix: this block used to fprintf(stderr) the summary PLUS
+                // one line PER CANDIDATE (279 lines for id=0xEF). On the PS4,
+                // stderr is a slow synchronous sink (~6.4 ms per write), so the
+                // ~280 fprintf in a tight loop cost 1807 ms — measured on device
+                // as `phase miss-fprintf id=239 dur=1807ms`, with the scheduler
+                // baton held the whole time (the entire faint freeze). The
+                // per-candidate dump is a desktop diagnostic, so it is now
+                // opt-in via PSR_FRAG_MISS_LOG (default OFF). The compact
+                // psr_trace_now hash-miss line below keeps every miss
+                // diagnosable with no synchronous I/O. Binding semantics are
+                // untouched.
+                static int miss_log = -1;
+                int miss_log_on = __atomic_load_n(&miss_log, __ATOMIC_RELAXED);
+                if (miss_log_on < 0) {
+                    const char* e = std::getenv("PSR_FRAG_MISS_LOG");
+                    miss_log_on = (e != nullptr && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+                    __atomic_store_n(&miss_log, miss_log_on, __ATOMIC_RELAXED);
                 }
-                if (hdr_valid) {
+                if (miss_log_on) {
                     fprintf(stderr,
-                        "  live header link_vram=0x%08X (no candidate range matched)\n",
-                        hdr_link_vram);
+                        "[reg-frag] no content-hash match for id=0x%X "
+                        "fragment_ptr=0x%08X live_hash=0x%016llX sizeInRam=0x%X "
+                        "(%zu candidates, %zu hashed) — deferring to size-fit / unregister\n",
+                        id, (uint32_t)fragment_ptr,
+                        (unsigned long long)live_hash, frag_size_in_ram,
+                        candidates.size(), nonzero_hash);
+                    for (size_t ci : candidates) {
+                        const SectionTableEntry& sec = sections_info.code_sections[ci];
+                        fprintf(stderr,
+                            "  cand[%zu] ram_addr=0x%08X size=0x%X "
+                            "content_hash=0x%016llX synthetic=%d\n",
+                            ci, uint32_t(sec.ram_addr), sec.size,
+                            (unsigned long long)sec.content_hash,
+                            is_synthetic_addr(uint32_t(sec.ram_addr)) ? 1 : 0);
+                    }
+                    if (hdr_valid) {
+                        fprintf(stderr,
+                            "  live header link_vram=0x%08X (no candidate range matched)\n",
+                            hdr_link_vram);
+                    }
+                    if (has_hashed_candidate) {
+                        fprintf(stderr,
+                            "  hashed candidate mismatch is terminal; leaving fragment unregistered\n");
+                    }
+                    fflush(stderr);
                 }
-                if (has_hashed_candidate) {
-                    fprintf(stderr,
-                        "  hashed candidate mismatch is terminal; leaving fragment unregistered\n");
-                }
-                fflush(stderr);
-                // 3F-A fix: this live-fragment dump used to be written ONE BYTE
-                // AT A TIME right here — inside the guest frame, with the
-                // scheduler baton held, so no other guest thread could run. On
-                // the PS4 PFS that cost 1812 ms (id=0xEF / 49.952 bytes) and was
-                // the entire faint freeze: the ring showed t7 Inval/Writeback
-                // DCache then silence, [reg-frag] total=1812 ms, and every other
-                // thread sat in a 1814-1832 ms recv. The dump is a desktop
-                // diagnostic, so it is now opt-in (PSR_DUMP_HASH_MISS=1) and,
-                // when enabled, written with a single bulk fwrite from a
-                // staging buffer. Binding semantics are untouched: the same
-                // path below (J-trampoline fallback / size-fit /
-                // leave_unregistered) still decides the fragment's fate.
+                mark("miss-fprintf");
+                // The live-fragment dump is a desktop diagnostic. It is opt-in
+                // (PSR_DUMP_HASH_MISS=1) and, when enabled, written with a
+                // single bulk fwrite from a staging buffer — never one byte at
+                // a time inside the guest frame with the scheduler baton held.
+                // (NOTE: the reference 1.8 s faint freeze was NOT this dump. On
+                // device the culprit measured as `phase miss-fprintf` = the
+                // synchronous fprintf(stderr) candidate flood above, now gated
+                // by PSR_FRAG_MISS_LOG. This dump gate is kept as hygiene.)
+                // Binding semantics are untouched: the same path below
+                // (J-trampoline fallback / size-fit / leave_unregistered) still
+                // decides the fragment's fate.
                 static int dump_hash_miss = -1;
                 int dump_on = __atomic_load_n(&dump_hash_miss, __ATOMIC_RELAXED);
                 if (dump_on < 0) {
@@ -1575,6 +1631,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
                               (unsigned long long)live_hash, frag_size_in_ram,
                               candidates.size(), has_hashed_candidate ? 1 : 0,
                               dump_on ? "on" : "off");
+                mark("miss-trace");
                 if (dump_on && dump_size != 0 &&
                     paddr + dump_size <= (8u * 1024u * 1024u)) {
                     char path[128];
@@ -1594,6 +1651,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
                                       wrote, dump_size, path);
                     }
                 }
+                mark("misslog");
                 // Issue #9: do NOT "pick first" — that is exactly how an oversized
                 // wrong variant got bound (size 0x32120 onto a 0x136F0 fragment).
                 // Defer: the unique-size-fit last resort below decides, and if that
@@ -1647,6 +1705,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
             }
         }
     }
+    mark("fallback");
 
     // Issue #9 last resort: hash + J-trampoline both failed to identify the
     // variant among same-id candidates (the model-slot case: the 0x100-window
@@ -1663,6 +1722,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
                 if (n_fit == 1) sole = ci;
             }
         }
+        mark("sizefit");
         if (n_fit == 1) {
             found_index = sole;
             fprintf(stderr,
@@ -1744,6 +1804,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
     // PSR #9: record this concrete instance (size + head-hash now known) into
     // the historical registry for the address-range / intact-check probe.
     frag_reg_record(rdram, id, (uint32_t)section.ram_addr, fragment_ptr, (uint32_t)section.size);
+    mark("record");
 
     // Diagnostic: log every successful registration so we can correlate
     // load order with crash post-mortem. Single line per fragment, includes
@@ -1769,6 +1830,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
     // registering the new section's. Skip the section we are about to
     // install so a no-op re-register doesn't churn it.
     evict_prior_at_base(found_index);
+    mark("evict");
 
     // Issue #9 Phase 1: if this fragment id previously loaded at a DIFFERENT runtime base,
     // that prior instance is now superseded — completely unregister its runtime range so its
@@ -1785,6 +1847,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
             }
         }
     }
+    mark("supersede");
 
     // Register every FuncEntry at both the runtime address and the
     // section's link-time vram (mirroring load_overlay). The link-time
@@ -1800,12 +1863,14 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
         // can map a return PC back to the variant that hosts it.
         pc_index_register(fe.func, found_index);
     }
+    mark("install");
 
     // Update section_addresses so reloc-driven RELOC_HI16/LO16 macros
     // resolve to the runtime base.
     if (section_addresses != nullptr) {
         secaddr_set(section.index, fragment_ptr, "register");
     }
+    mark("secaddr");
 
     // Issue #9 Phase 1: record this instance's live runtime range so the NEXT load of this id
     // at a different base can supersede-unregister it (above).
@@ -1846,6 +1911,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
             std::abort();
         }
     }
+    mark("synth");
 
     // Track in loaded_sections so unload paths (and the diagnostic dump)
     // see this fragment. Avoid duplicate entries if Memmap_RelocateFragment
@@ -1863,6 +1929,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
     // per id, mirroring gFragments[].
     runtime_fragment_id_to_section[id] = found_index;
     record_load_order(found_index);
+    mark("loaded");
 
     // Run the textbin trampoline scanner on the fragment, same as the
     // DMA path. Resolves +0x00 J-slot dispatch and any in-header
@@ -1879,6 +1946,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
     // Pending trampolines may now resolve.
     retry_pending_trampolines();
     probe_func_map_entry("retry_pending");
+    mark("retry");
 
     // Did this registration leave any section base misaligned? (catches an
     // OOB/neighboring write that bypassed secaddr_set.)
@@ -1887,6 +1955,7 @@ void recomp::overlays::register_runtime_fragment(uint8_t* rdram, uint32_t id, in
         std::snprintf(where, sizeof(where), "register id=0x%X sec=%zu", id, found_index);
         secaddr_verify(where);
     }
+    mark("verify");
 }
 
 static void load_special_overlay(const SectionTableEntry& section, int32_t ram) {

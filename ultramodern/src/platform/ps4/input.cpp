@@ -3,6 +3,7 @@
 #include <array>
 #include <cstdio>
 #include <mutex>
+#include <chrono>
 
 #include <orbis/Pad.h>
 #include <orbis/UserService.h>
@@ -10,6 +11,12 @@
 #include "input_mapping.hpp"
 #include "system.hpp"
 #include "ultramodern/ps4_trace.hpp"   // psr_trace_now: no-op off-target
+
+// Forward declaration: ps4_osd_process_input is defined in ps4_game/ps4_osd_input.cpp
+// (built into ps4_game). ultramodern cannot include ps4_game headers directly.
+namespace pokestadium {
+void ps4_osd_process_input(bool l3, bool r3, uint64_t now_ms);
+}
 
 namespace {
 constexpr int kControllerCount = 4;
@@ -276,6 +283,8 @@ ultramodern::platform::ps4::detail::PadInputState read_pad_input(
         .r1 = (buttons & ORBIS_PAD_BUTTON_R1) != 0,
         .l2 = (buttons & ORBIS_PAD_BUTTON_L2) != 0,
         .r2 = (buttons & ORBIS_PAD_BUTTON_R2) != 0,
+        .l3 = (buttons & ORBIS_PAD_BUTTON_L3) != 0,
+        .r3 = (buttons & ORBIS_PAD_BUTTON_R3) != 0,
         .left_x = data.leftStick.x,
         .left_y = data.leftStick.y,
         .right_x = data.rightStick.x,
@@ -288,6 +297,23 @@ ultramodern::platform::ps4::detail::PadInputState read_pad_input(
 void poll_input() {
     std::lock_guard lock{pad_state.mutex};
     refresh_pads_locked();
+
+    // Overlay L3+R3: detecta pressão simultânea nos sticks do primeiro pad
+    // conectado e alterna a visibilidade do overlay.
+    for (int i = 0; i < kControllerCount; ++i) {
+        if (pad_state.slots[i].connected) {
+            const auto& data = pad_state.slots[i].data;
+            const uint64_t now_ms =
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+            pokestadium::ps4_osd_process_input(
+                (data.buttons & ORBIS_PAD_BUTTON_L3) != 0,
+                (data.buttons & ORBIS_PAD_BUTTON_R3) != 0,
+                now_ms);
+            break;
+        }
+    }
 }
 
 bool get_input(int controller_num, uint16_t* buttons, float* x, float* y) {

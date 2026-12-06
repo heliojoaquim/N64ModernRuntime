@@ -16,6 +16,8 @@ namespace ultramodern::platform::ps4::detail {
         bool r1;
         bool l2;
         bool r2;
+        bool l3;   // left stick pressed (L3)
+        bool r3;   // right stick pressed (R3)
         uint8_t left_x;
         uint8_t left_y;
         uint8_t right_x;

@@ -27,6 +27,10 @@ namespace librecomp::gbcart {
     // True iff a cart is mounted + loaded on this port.
     bool has_pak(int port);
 
+    // Paths of the cart mounted on this port (empty if none).
+    std::filesystem::path cart_rom_path(int port);
+    std::filesystem::path cart_save_path(int port);
+
     // Read/write one accessory block (block_size bytes) at libultra block
     // address `block_address`. `out`/`data` point to block_size bytes. Returns 0
     // on success, or a libultra PFS error code (1 = no pak, 5 = invalid arg).

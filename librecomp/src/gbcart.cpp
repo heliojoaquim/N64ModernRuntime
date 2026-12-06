@@ -445,6 +445,22 @@ bool has_pak(int port) {
     return port >= 0 && port < port_count && ports[port].configured;
 }
 
+std::filesystem::path cart_rom_path(int port) {
+    std::scoped_lock lock(port_mutex);
+    if (port < 0 || port >= port_count || !ports[port].configured) {
+        return {};
+    }
+    return ports[port].cart.rom_path;
+}
+
+std::filesystem::path cart_save_path(int port) {
+    std::scoped_lock lock(port_mutex);
+    if (port < 0 || port >= port_count || !ports[port].configured) {
+        return {};
+    }
+    return ports[port].cart.save_path;
+}
+
 // Diagnostic: env-gated trace of the GB-Tower SRAM self-test (PSR_GBSELFTEST=1).
 static bool gbselftest_trace() {
     static const bool on = [] {

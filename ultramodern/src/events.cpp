@@ -1252,6 +1252,36 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
                     psr_trace_now("[sptask] gfx send_dl returned type=%u -> dp_complete",
                                   (unsigned)task_action->task.t.type);
                 }
+                // ── Freeze diagnosis: measure the BLOCKING send_dl duration ──
+                // The graphics thread blocks HERE while RT64 processes the DL.
+                // A send_dl of ~1.8 s delays the DP-done message, which the game
+                // thread awaits in osRecvMesg — the observed faint freeze.
+                // Logging policy: > 100 ms rate-limited (8 + 1/16); > 500 ms
+                // ALWAYS logged (no rate limiting).
+                {
+                    const auto dur_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now() - renderer_start).count();
+                    if (dur_ms > 100) {
+                        static std::atomic<uint32_t> send_dl_slow_n{0};
+                        if (dur_ms > 500) {
+                            psr_trace_now("[send-slow] dl_block=%lldms type=%u "
+                                          "data_size=%u host_thread=gfx_dl",
+                                          (long long)dur_ms,
+                                          (unsigned)task_action->task.t.type,
+                                          (unsigned)task_action->task.t.data_size);
+                        } else {
+                            const uint32_t sn = send_dl_slow_n.fetch_add(
+                                1, std::memory_order_relaxed);
+                            if (sn < 8 || (sn & 15) == 0) {
+                                psr_trace_now("[send-slow] block=%lldms type=%u "
+                                              "(count=%u)",
+                                              (long long)dur_ms,
+                                              (unsigned)task_action->task.t.type,
+                                              (unsigned)(sn + 1));
+                            }
+                        }
+                    }
+                }
 #endif
 #ifdef N64_COSIM
                 if (task_action->cosim_gfx_seq != 0) {

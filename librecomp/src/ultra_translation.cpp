@@ -11,11 +11,16 @@
 //
 // ---------------------------------------------------------------------
 
+#include <atomic>
 #include <memory>
 #include <ultramodern/ultra64.h>
 #include <ultramodern/ultramodern.hpp>
+#include <ultramodern/scheduler_tick.hpp>
+#include <ultramodern/ps4_trace.hpp>
 #include "recomp.h"
 #include "librecomp/ultra_trace.hpp"
+
+using ultramodern::now_ms;
 
 extern "C" void osInitialize_recomp(uint8_t * rdram, recomp_context * ctx) {
     LIBRECOMP_ULTRA_TRACE(ctx);
@@ -85,7 +90,46 @@ extern "C" void recomp_publish_ai_len(uint8_t* rdram);
 extern "C" void osRecvMesg_recomp(uint8_t* rdram, recomp_context* ctx) {
     LIBRECOMP_ULTRA_TRACE(ctx);
     uint32_t ra = (uint32_t)ctx->r31, mq = (uint32_t)ctx->r4, flags = (uint32_t)ctx->r6;
+    // ── Freeze diagnosis: measure how long this osRecvMesg blocks ──────────
+    // The Pokemon faint freeze (~1-2 s) happens when a guest thread blocks on
+    // a message that never arrives. Measuring the block duration HERE (at the
+    // HLE wrapper) captures every long block, regardless of which guest
+    // function issued the call.
+    // Logging policy (faint-freeze Phase 2):
+    //   - blocks > 500 ms: ALWAYS logged with full context (mq, flags, result,
+    //     guest thread id, ra, monotonic start time) — never rate-limited;
+    //   - blocks 100-500 ms: rate-limited (first 8, then 1/16).
+    const uint64_t recv_start_ms = ultramodern::now_ms();
     ctx->r2 = osRecvMesg(rdram, (int32_t)ctx->r4, (int32_t)ctx->r5, (s32)ctx->r6);
+    const uint64_t recv_block_ms = ultramodern::now_ms() - recv_start_ms;
+    if (recv_block_ms > 100) {
+        static std::atomic<uint32_t> recv_slow_log_n{0};
+        if (recv_block_ms > 500) {
+            // ALWAYS logged: a >500 ms block is a freeze candidate. Full
+            // context so the queue and caller are identified in one line.
+            uint32_t thread_id = 0;
+            PTR(OSThread) self = ultramodern::this_thread();
+            if (self != NULLPTR) {
+                thread_id = TO_PTR(OSThread, self)->id;
+            }
+            psr_trace_now("[recv-slow] FREEZE-CANDIDATE block=%llums "
+                          "mq=0x%08X flags=%u result=0x%08X ra=0x%08X "
+                          "thread=%u start_ms=%llums",
+                          (unsigned long long)recv_block_ms,
+                          (unsigned)mq, (unsigned)flags,
+                          (unsigned)(uint32_t)ctx->r2,
+                          (unsigned)ra, (unsigned)thread_id,
+                          (unsigned long long)recv_start_ms);
+        } else {
+            const uint32_t n = recv_slow_log_n.fetch_add(1, std::memory_order_relaxed);
+            if (n < 8 || (n & 15) == 0) {
+                psr_trace_now("[recv-slow] block=%llums mq=0x%08X flags=%u ra=0x%08X (count=%u)",
+                              (unsigned long long)recv_block_ms,
+                              (unsigned)mq, (unsigned)flags, (unsigned)ra,
+                              (unsigned)(n + 1));
+            }
+        }
+    }
     // Keep the raw AI_LEN register hardware-fresh for audio threads that
     // read it right after waking (see recomp_publish_ai_len in ai.cpp).
     recomp_publish_ai_len(rdram);

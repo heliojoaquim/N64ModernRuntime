@@ -22,6 +22,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdarg>
 #include <cstring>
 #include <string>
 #include <mutex>
@@ -32,6 +33,7 @@
 #endif
 #if defined(__ORBIS__)
 #include <unistd.h>            // write(2): unico primitivo de log que entrega on-device
+#include <fcntl.h>             // open(O_APPEND): save trace durável
 #endif
 #include "recomp.h"
 #include "librecomp/addresses.hpp"
@@ -181,6 +183,34 @@ constexpr uint32_t phys_to_k1(uint32_t addr) {
 void save_write_ptr(const void* in, uint32_t offset, uint32_t count);
 void save_clear(uint32_t start, uint32_t size, char value);
 
+// ── Durable save trace ───────────────────────────────────────────────────
+// stderr goes through an async pipe into /data/psr_stdio.log, and that file is
+// lost every time the console kills the app (it was 0 bytes after a session
+// that saved twice). The save path must be diagnosable after the fact, so its
+// events go to a dedicated append-only file instead: open + write + close per
+// line, a handful of lines per save, immune to the process being killed.
+static void psr_save_trace(const char* fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = std::vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    if (n <= 0) {
+        return;
+    }
+    const size_t len = size_t(n) < sizeof(buf) ? size_t(n) : sizeof(buf) - 1;
+#if defined(__ORBIS__)
+    const int fd = ::open("/data/psr_save.log", O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd >= 0) {
+        (void)::write(fd, buf, len);
+        ::close(fd);
+    }
+#else
+    (void)::fwrite(buf, 1, len, stderr);
+    ::fflush(stderr);
+#endif
+}
+
 namespace {
     constexpr uint32_t flash_size = 0x20000;
     constexpr uint32_t flash_page_size = 128;
@@ -214,6 +244,31 @@ namespace {
     uint32_t flash_pending_erase_page = 0;
     std::array<char, flash_page_size> flash_write_buffer{};
 
+    // ── Save diagnosis (temporary) ──────────────────────────────────────
+    // The console save file exists and is flushed, but progress did not
+    // survive a reopen, so the question is whether the guest ever programmed
+    // real (non-0xFF) bytes and whether boot reloaded them. Count them:
+    // a blank flash is all 0xFF, so any nonzero count proves the guest wrote
+    // real data and any zero count proves it only ever erased.
+    int flash_log_budget = 48;
+    bool flash_log_wanted() {
+        if (flash_log_budget <= 0) {
+            return false;
+        }
+        flash_log_budget--;
+        return true;
+    }
+    size_t flash_non_ff_count(const void* data, size_t size) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        size_t n = 0;
+        for (size_t i = 0; i < size; i++) {
+            if (p[i] != 0xFF) {
+                n++;
+            }
+        }
+        return n;
+    }
+
     bool flash_region_contains(uint32_t physical_addr, uint32_t size) {
         if (!recomp::flashram_allowed()) {
             return false;
@@ -231,12 +286,19 @@ namespace {
 
     void flash_program_page(uint32_t page_num) {
         const uint32_t offset = flash_page_offset(page_num);
-        if (offset + flash_page_size <= flash_size) {
-            save_write_ptr(flash_write_buffer.data(), offset, flash_page_size);
-            flash_status = 0x04;
+        const bool in_range = offset + flash_page_size <= flash_size;
+        if (!in_range) {
+            // A dropped program makes the guest's own write-verify fail, so it
+            // must never be silent. Only out-of-range is logged: a line per
+            // page would open/write/close 110 times per save on the guest
+            // thread.
+            psr_save_trace("[save] program page=%u offset=0x%05X OUT-OF-RANGE-DROPPED\n",
+                           page_num, offset);
+            flash_status = 0;
         }
         else {
-            flash_status = 0;
+            save_write_ptr(flash_write_buffer.data(), offset, flash_page_size);
+            flash_status = 0x04;
         }
         flash_mode = FlashMode::Status;
     }
@@ -244,6 +306,10 @@ namespace {
     void flash_erase_sector(uint32_t page_num) {
         const uint32_t sector_page = (page_num / flash_pages_per_sector) * flash_pages_per_sector;
         const uint32_t offset = flash_page_offset(sector_page);
+        if (flash_log_wanted()) {
+            psr_save_trace("[save] erase sector page_arg=%u offset=0x%05X\n",
+                           page_num, offset);
+        }
         if (offset + flash_sector_size <= flash_size) {
             save_clear(offset, flash_sector_size, static_cast<char>(0xFF));
             flash_status = 0x08;
@@ -255,6 +321,7 @@ namespace {
     }
 
     void flash_erase_chip() {
+        psr_save_trace("[save] erase CHIP (whole 0x%05X)\n", flash_size);
         save_clear(0, flash_size, static_cast<char>(0xFF));
         flash_status = 0x08;
         flash_mode = FlashMode::Status;
@@ -421,29 +488,90 @@ void set_save_file_path(const std::u8string& subfolder, const std::u8string& nam
 }
 
 void update_save_file() {
-    bool saving_failed = false;
-    {
-        std::ofstream save_file = recomp::open_output_file_with_backup(ultramodern::get_save_file_path(), std::ios_base::binary);
+    // The commit is done with rename(2), not copy_file(): on the console a
+    // copy-based finalize was observed to leave the finished image stranded in
+    // "<path>.temp" while "<path>" stayed at the previous (or mid-save) state,
+    // which is exactly how a session's progress was lost. rename() over the
+    // same directory is atomic and needs no extra space:
+    //   1. write the whole buffer to  <path>.temp
+    //   2. rename(<path> -> <path>.bak)   (the previous save becomes the backup)
+    //   3. rename(<path>.temp -> <path>)  (atomic promotion)
+    const std::filesystem::path path = ultramodern::get_save_file_path();
+    std::filesystem::path temp_path{path};
+    temp_path += std::string(".temp");
+    std::filesystem::path backup_path{path};
+    backup_path += std::string(".bak");
 
-        if (save_file.good()) {
-            std::lock_guard lock{ save_context.save_buffer_mutex };
-            save_file.write(save_context.save_buffer.data(), save_context.save_buffer.size());
-            if (!save_file.good()) {
-                saving_failed = true;
-                fprintf(stderr, "[save] write failed: %s\n",
-                        ultramodern::get_save_file_path().string().c_str());
-            }
+    bool saving_failed = false;
+
+    // 1. Write the live buffer to the temp file and verify it landed whole.
+    {
+        std::ofstream temp_file{temp_path, std::ios_base::binary | std::ios_base::trunc};
+        if (!temp_file.good()) {
+            saving_failed = true;
+            psr_save_trace("[save] FAILED open temp '%s'\n", temp_path.string().c_str());
         }
         else {
-            saving_failed = true;
-            fprintf(stderr, "[save] cannot open for writing: %s\n",
-                    ultramodern::get_save_file_path().string().c_str());
+            {
+                std::lock_guard lock{ save_context.save_buffer_mutex };
+                temp_file.write(save_context.save_buffer.data(),
+                                save_context.save_buffer.size());
+            }
+            temp_file.close();
+            if (!temp_file.good()) {
+                saving_failed = true;
+                psr_save_trace("[save] FAILED write temp '%s'\n", temp_path.string().c_str());
+            }
+        }
+        if (!saving_failed) {
+            std::error_code size_ec;
+            const auto written = std::filesystem::file_size(temp_path, size_ec);
+            if (size_ec || written != save_context.save_buffer.size()) {
+                saving_failed = true;
+                psr_save_trace("[save] FAILED temp size '%s' got=%llu want=%zu ec=%d(%s)\n",
+                               temp_path.string().c_str(),
+                               static_cast<unsigned long long>(written),
+                               save_context.save_buffer.size(),
+                               size_ec.value(), size_ec.message().c_str());
+            }
         }
     }
+
+    // 2. Keep the previous save as the backup.
     if (!saving_failed) {
-        saving_failed = !recomp::finalize_output_file_with_backup(ultramodern::get_save_file_path());
+        std::error_code ec;
+        if (std::filesystem::exists(path, ec)) {
+            std::filesystem::rename(path, backup_path, ec);
+            if (ec) {
+                saving_failed = true;
+                psr_save_trace("[save] FAILED rename '%s' -> '%s' ec=%d(%s)\n",
+                               path.string().c_str(), backup_path.string().c_str(),
+                               ec.value(), ec.message().c_str());
+            }
+        }
+    }
+
+    // 3. Promote the temp file over the canonical name.
+    if (!saving_failed) {
+        std::error_code ec;
+        std::filesystem::rename(temp_path, path, ec);
+        if (ec) {
+            saving_failed = true;
+            psr_save_trace("[save] FAILED rename '%s' -> '%s' ec=%d(%s)\n",
+                           temp_path.string().c_str(), path.string().c_str(),
+                           ec.value(), ec.message().c_str());
+        }
+    }
+
+    if (!saving_failed && flash_log_wanted()) {
+        psr_save_trace("[save] flush '%s' bytes=%zu nonzero=%zu\n",
+                       path.string().c_str(), save_context.save_buffer.size(),
+                       flash_non_ff_count(save_context.save_buffer.data(),
+                                          save_context.save_buffer.size()));
     }
     if (saving_failed) {
+        // The temp file stays behind on purpose: read_save_file() recovers it
+        // on the next boot when it is complete.
         ultramodern::error_handling::message_box("Failed to write to the save file. Check your file permissions and whether the save folder has been moved to Dropbox or similar, as this can cause issues.");
     }
 }
@@ -457,8 +585,10 @@ void saving_thread_func(RDRAM_ARG1) {
     constexpr int64_t write_wait_us = 10000;
     constexpr int max_coalesced = 128;
 
+    // Hoisted out of the loop so the shutdown path below can see it.
+    bool dirty = false;
+
     while (!exited) {
-        bool dirty = false;
         int folded = 0;
 
         // Drain incoming writes, merging consecutive ones into a single
@@ -471,11 +601,27 @@ void saving_thread_func(RDRAM_ARG1) {
         // Only touch the file when at least one write landed this round.
         if (dirty) {
             update_save_file();
+            dirty = false;
         }
 
         if (save_context.swap_file_pending_sempahore.tryWait()) {
             save_context.swap_file_ready_sempahore.signal();
         }
+    }
+
+    // Shutdown: writes signalled while this thread was blocked (or right before
+    // `exited` was observed) have not reached the file yet. A game that saves
+    // and then quits within the coalescing window used to lose that save
+    // silently, because the loop exited with the tokens still queued. Drain
+    // them and flush once on the way out.
+    while (save_context.write_sempahore.tryWait()) {
+        dirty = true;
+    }
+    if (dirty) {
+        psr_save_trace("[save] final flush on shutdown (nonzero=%zu)\n",
+                       flash_non_ff_count(save_context.save_buffer.data(),
+                                          save_context.save_buffer.size()));
+        update_save_file();
     }
 }
 
@@ -579,10 +725,68 @@ void read_save_file() {
         recomp::get_save_type() == recomp::SaveType::Flashram ? static_cast<char>(0xFF) : 0;
     std::fill(save_context.save_buffer.begin(), save_context.save_buffer.end(), blank_value);
 
-    // Read the save file if it exists.
-    std::ifstream save_file = recomp::open_input_file_with_backup(save_file_path, std::ios_base::binary);
-    if (save_file.good()) {
-        save_file.read(save_context.save_buffer.data(), save_context.save_buffer.size());
+    // Crash recovery: update_save_file() writes the whole buffer to "<path>.temp"
+    // and only then commits it over "<path>". If the process dies in between -
+    // the console closes a multi-hundred-MB app without a graceful shutdown, or
+    // the guest faults mid-flush - the freshest save is left in the orphaned
+    // temp file and "<path>" still holds the previous (or even half-written)
+    // state. Prefer the temp file when it is complete, then commit it so the
+    // canonical file is brought up to date.
+    std::filesystem::path temp_save_path{save_file_path};
+    temp_save_path += std::string(".temp");
+    bool recovered_temp = false;
+    {
+        std::error_code temp_ec;
+        const auto temp_size = std::filesystem::file_size(temp_save_path, temp_ec);
+        const bool size_ok = !temp_ec && temp_size == save_context.save_buffer.size();
+        psr_save_trace("[save] probe temp='%s' size=%llu ec=%d(%s) want=%zu use=%d\n",
+                       temp_save_path.string().c_str(),
+                       static_cast<unsigned long long>(temp_size), temp_ec.value(),
+                       temp_ec.message().c_str(), save_context.save_buffer.size(),
+                       size_ok ? 1 : 0);
+        if (size_ok) {
+            std::ifstream temp_file{temp_save_path, std::ios_base::binary};
+            if (temp_file.good()) {
+                temp_file.read(save_context.save_buffer.data(),
+                               save_context.save_buffer.size());
+                recovered_temp = temp_file.good() || temp_file.gcount() ==
+                                std::streamsize(save_context.save_buffer.size());
+            }
+            if (recovered_temp) {
+                psr_save_trace("[save] recovered orphaned temp '%s' (%llu bytes)\n",
+                               temp_save_path.string().c_str(),
+                               static_cast<unsigned long long>(temp_size));
+            }
+        }
+    }
+
+    // Read the save file if it exists (only when no temp was recovered).
+    bool save_file_opened = false;
+    if (!recovered_temp) {
+        std::ifstream save_file = recomp::open_input_file_with_backup(save_file_path, std::ios_base::binary);
+        save_file_opened = save_file.good();
+        if (save_file_opened) {
+            save_file.read(save_context.save_buffer.data(), save_context.save_buffer.size());
+        }
+    }
+    {
+        // Diagnosis: is a real save being reloaded at boot, or only a blank
+        // (all-0xFF) image created by an erase?
+        const auto* head = reinterpret_cast<const uint8_t*>(save_context.save_buffer.data());
+        psr_save_trace(
+            "[save] load '%s' temp=%d opened=%d filled=%zu nonzero=%zu head=%02X%02X%02X%02X\n",
+            save_file_path.string().c_str(), recovered_temp ? 1 : 0,
+            save_file_opened ? 1 : 0,
+            save_context.save_buffer.size(),
+            flash_non_ff_count(save_context.save_buffer.data(), save_context.save_buffer.size()),
+            head[0], head[1], head[2], head[3]);
+    }
+
+    if (recovered_temp) {
+        // Commit the recovered buffer immediately: this rewrites the temp file
+        // and folds it over the canonical one, so the next boot loads the same
+        // image even if the console is killed again.
+        update_save_file();
     }
 }
 

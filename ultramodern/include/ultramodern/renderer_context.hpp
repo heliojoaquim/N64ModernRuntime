@@ -88,6 +88,7 @@ namespace ultramodern {
                 virtual void send_dl(const OSTask* task) = 0;
                 virtual void update_screen() = 0;
                 virtual void shutdown() = 0;
+                virtual void draw_overlay() {}  // no-op por padrão; sobreescrever para overlay na tela
                 virtual uint32_t get_display_framerate() const = 0;
                 virtual float get_resolution_scale() const = 0;
 
